@@ -1,0 +1,15 @@
+## Interface: 11509, 16001, 120105
+## Version: 2.0.0-rc7
+## Title: Kong Config
+## Author: Xentaros
+## Notes: A GUI for configuring Kong.
+## Dependencies: Kong
+## LoadOnDemand: 1
+
+libs\AceGUI-3.0\AceGUI-3.0.xml
+libs\AceGUIWidget-CollapsibleGroup.lua
+libs\AceGUIWidget-EasyMenuDropDown.lua
+libs\ConditionEditor.lua
+
+FrameBlacklist.lua
+KongConfig.lua
