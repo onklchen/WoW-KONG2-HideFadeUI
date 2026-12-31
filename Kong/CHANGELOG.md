@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (unreleased)
+## 2.0.0 (2026-12-31)
 
 Kong 2 is a rewrite of Kong Automatic UI Hider 1.6a by Xentaros for Retail, Forever and Classic Era. All changes below are relative to 1.6a.
 

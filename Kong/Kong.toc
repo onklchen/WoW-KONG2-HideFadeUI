@@ -1,6 +1,5 @@
 ## Interface: 11509, 16001, 120107
-## Version: 2.0.0-alpha.1.10
-## X-Kong-Client: Forever [AllowLoadGameType camelot]
+## Version: 2.0.0
 ## Title: Kong
 ## Author: onkl (Original Addon by Xentaros)
 ## Notes: Fades UI regions in and out based on user-specified conditions. /kong

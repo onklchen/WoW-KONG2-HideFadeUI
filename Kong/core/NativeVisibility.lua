@@ -30,10 +30,12 @@ end
 local function Decision(settings)
     local hover = settings.Mouseover
     if hover and hover.refs > 0 then return true end
-    local hasHide, hasShow, reveal, last
+    local hasHide, hasShow, reveal, last, excluded
     for _, trigger in ipairs(settings) do
-        if trigger ~= hover and not A.TriggerPolicy.IsConditionOnly(trigger) and not Native.Restricted(trigger.Condition) then
-            if trigger.visibilityAction == "hide" then
+        if trigger ~= hover and not A.TriggerPolicy.IsConditionOnly(trigger) then
+            if Native.Restricted(trigger.Condition) then
+                excluded = true
+            elseif trigger.visibilityAction == "hide" then
                 if trigger.refs > 0 then return false, trigger.secondsTillOut end
                 hasHide = true
             else
@@ -44,15 +46,67 @@ local function Decision(settings)
         if trigger.lastFadeTime and (not last or trigger.lastFadeTime > last.lastFadeTime) then last = trigger end
     end
     if reveal or (hasHide and not hasShow) then return true end
+    -- Restricted rules stay saved for other clients and group members.
+    -- Without a public rule or hover, release our hide. An intentionally
+    -- empty rule set still follows the normal default.
+    if excluded and not hasShow and settings.mouseoverEnabled == false then return true end
     return false, (last or settings.TriggerDefaults).secondsTillOut
 end
 
 local function Release(state)
     C:CancelScheduled(state)
-    state.waiting, state.due = nil, nil
+    state.pending, state.due = nil, nil
     local old = state.target
     state.target = nil
     if old then Hidden.Release(old, true) end
+end
+
+-- Keep the absolute time separate from the configured delay. Apply can
+-- temporarily replace the controller or its timer before Store refuses.
+function Native.CaptureDeadline(region)
+    local state = active[region]
+    return state and state.pending
+end
+
+-- Reuse only the deadline. The restored rules must independently request
+-- the same hide. Never restore a timer handle or a permission to write.
+function Native.RestoreDeadline(saved)
+    if not saved then return end
+    local state = active[saved.owner]
+    if not state then return end
+    -- A zero-delay draft may already have hidden the target. Undo only
+    -- our premature write and let the restored decision request a new wait.
+    if state.due and state.target == saved.target and saved.time > GetTime() then
+        Release(state)
+        Native.Refresh(saved.owner)
+        state = active[saved.owner]
+    end
+    local pending = state and state.pending
+    if not pending or pending.target ~= saved.target or pending.delay ~= saved.delay then return end
+    local remaining = saved.time - GetTime()
+    if remaining > 0 then
+        if pending.time == saved.time then return end
+        state.pending = saved
+        if C:Schedule(state, remaining, state.elapsed) then return end
+    end
+    C:CancelScheduled(state)
+    state.elapsed()
+end
+
+local function Wait(region, state, destination, delay)
+    local pending = state.pending
+    if pending and pending.delay == delay then
+        -- A scope change by the same owner keeps the running timer. Replace
+        -- the snapshot so a failed Apply still refers to the original target.
+        if pending.target ~= destination then
+            state.pending = {owner = region, target = destination, delay = delay, time = pending.time}
+        end
+        return true
+    end
+    if C:Schedule(state, delay, state.elapsed) then
+        state.pending = {owner = region, target = destination, delay = delay, time = GetTime() + delay}
+        return true
+    end
 end
 
 local function Visible(region)
@@ -77,9 +131,11 @@ local function Apply(region, state)
     -- A delayed hide must use the current rule result and target. Disabling
     -- the owner cancels its own deadline without touching any other owner.
     if not state.due and delay and delay > 0 then
-        if state.waiting == delay then return end
-        state.waiting = delay
-        if C:Schedule(state, delay, state.elapsed) then return end
+        if Wait(region, state, destination, delay) then return end
+    end
+    if state.pending then
+        C:CancelScheduled(state)
+        state.pending = nil
     end
     state.due, state.target = true, destination
     if Hidden.Native(destination) == false then Release(state) end
@@ -130,7 +186,7 @@ function Native.Enable(region, resolve, canReveal)
     local state = {resolve = resolve, canReveal = canReveal}
     active[region] = state
     function state.elapsed()
-        state.waiting, state.due = nil, true
+        state.pending, state.due = nil, true
         Native.Refresh(region)
     end
     Native.Refresh(region)

@@ -51,7 +51,7 @@ local function Refresh(region)
     if ok == false then error(reason or "Could not refresh frame") end
 end
 
-local function RestoreFrame(region, settings, previous, backups, staged, oldRoots, groups, fade, mouseRefs, reason)
+local function RestoreFrame(region, settings, previous, backups, staged, oldRoots, groups, fade, deadline, mouseRefs, reason)
     local failures = {}
     Attempt(failures, "Unbind", SecretAlpha.Unbind, region)
     local removed = {}
@@ -81,6 +81,7 @@ local function RestoreFrame(region, settings, previous, backups, staged, oldRoot
     Attempt(failures, "Mouseover", A.Mouseover.Restore, region, settings, mouseRefs)
     Attempt(failures, "Alpha binding", SecretAlpha.Sync, region, settings)
     Attempt(failures, "Visibility", A.Visibility.ApplyVisibility, region)
+    Attempt(failures, "Native deadline", A.NativeVisibility.RestoreDeadline, deadline)
     if fade and Runtime.Managed(region) and not A.UsesPreviewAlpha(region) and not SecretAlpha.IsActive(region) then
         Attempt(failures, "Fade", Motion.Restore, region, fade)
     end
@@ -265,6 +266,13 @@ local function Install(region, settings, staged, validatedGroups, structureChang
     end
 end
 
+local function CaptureDeadline(region)
+    -- A higher-priority map record can temporarily displace another owner.
+    local mapOwner = A.MinimapVisibility.Owner()
+    local owner = mapOwner and A.MinimapVisibility.IsMap(region) and mapOwner or region
+    return A.NativeVisibility.CaptureDeadline(owner)
+end
+
 local function ApplyFrame(region, record, groupNames, path, editKey, revision)
     local settings = Kong_Frames[region]
     if not settings then return false, "Frame is no longer managed" end
@@ -285,6 +293,7 @@ local function ApplyFrame(region, record, groupNames, path, editKey, revision)
     end
     local groups = GroupRuntime.CaptureMemberships(settings.index, path)
     local fade = Motion.Capture(region)
+    local deadline = CaptureDeadline(region)
     local previous, oldRoots = {}, {}
     for key, value in pairs(settings) do previous[key] = value end
     local previousMouseoverRefs = previous.Mouseover and previous.Mouseover.refs
@@ -307,7 +316,7 @@ local function ApplyFrame(region, record, groupNames, path, editKey, revision)
     end)
     if not success then
         return RestoreFrame(region, settings, previous, triggerBackups, staged, oldRoots,
-            groups, fade, previousMouseoverRefs, reason)
+            groups, fade, deadline, previousMouseoverRefs, reason)
     end
     -- The new frame owns its connections now. Cleanup must not roll it back.
     local failures = {}
