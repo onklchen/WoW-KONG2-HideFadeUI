@@ -9,7 +9,7 @@
         Kong_ToggleCommandHandler();
     </Binding>
     <Binding name="KONG_CONFIG" description="Open Config GUI">
-        if C_AddOns.LoadAddOn('KongConfig') then
+        if (C_AddOns and C_AddOns.LoadAddOn or LoadAddOn)('KongConfig') then
             KongConfig_Show()
         else
             Kong_Error("Kong Config is either disabled or not installed.");

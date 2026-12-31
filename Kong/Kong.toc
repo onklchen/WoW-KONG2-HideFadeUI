@@ -1,18 +1,76 @@
-## Interface: 11509, 16001, 120105
-## Version: 2.0.0-ChatGPT
+## Interface: 11509, 16001, 120107
+## Version: 2.0.0-alpha.1.10
+## X-Kong-Client: Forever [AllowLoadGameType camelot]
 ## Title: Kong
-## Author: Xentaros
-## Notes: Fades UI regions in and out based on user-specified conditions.
+## Author: onkl (Original Addon by Xentaros)
+## Notes: Fades UI regions in and out based on user-specified conditions. /kong
+## IconTexture: Interface\Icons\ability_ambush
+
+## Category: User Interface
+## Category-enUS: User Interface
+## Category-deDE: Benutzerinterface
+## Category-esES: Interfaz de usuario
+## Category-esMX: Interfaz de usuario
+## Category-frFR: Interface utilisateur
+## Category-itIT: Interfaccia utente
+## Category-koKR: 사용자 인터페이스
+## Category-ptBR: Interface do usuário
+## Category-ruRU: Интерфейс пользователя
+## Category-zhCN: 用户界面
+## Category-zhTW: 使用者介面
+
 ## SavedVariablesPerCharacter: Kong_Settings
-## SavedVariables: Kong_Profiles
-## OptionalDeps: Tukui, SexyMap
+## SavedVariables: Kong_Profiles, Kong_SidebarChanges
 
-libs\LibStub\LibStub.lua
-libs\LibUserSpecifiedConditions\LibUserSpecifiedConditions.xml
+core\Client.lua
+core\Conditions\Engine.lua
+core\RegionAccess.lua
+core\ChatWindows.lua
+core\Conditions\Types\Logic.lua
+core\Conditions\Types\Math.lua
+core\Conditions\Types\Misc.lua
+core\Conditions\Types\Text.lua
+core\Conditions\Types\UnitHealth.lua
+core\Conditions\Types\UnitPower.lua
+core\Conditions\Types\Unit.lua
+core\Conditions\Types\SpellRange.lua
+core\Conditions\Types\KongExtensions.lua
+core\Conditions\Types\Chat.lua
 
-classes\EventDispatcher.lua
-classes\Fader.lua
-classes\ObjectPool.lua
+core\Conditions\Types\Activity.lua
+core\Conditions\Types\StatusBar.lua
+providers\BagWindows.lua
+core\Conditions\Types\Bags.lua
+core\Conditions\Types\Travel.lua
+core\Conditions\Types\QuestProgress.lua
+core\Conditions\SharedPolling.lua
 
+core\AlphaOwnership.lua
+core\HideOwnership.lua
+core\FadeController.lua
+core\TriggerPolicy.lua
+core\ProfileData.lua
+providers\Details.lua
+core\LegacyImport.lua
+core\FramePath.lua
+core\FrameRelationships.lua
+core\WindowParts.lua
+core\NativeVisibility.lua
+core\HoverBounds.lua
+core\GroupRuntime.lua
+core\BindingMode.lua
+core\SecretAlpha.lua
+
+core\RecordValidation.lua
+core\FrameRegistry.lua
+core\FrameRuntime.lua
+core\Visibility.lua
+providers\Minimap.lua
+core\FrameFeatures.lua
+features\MinimapVisibility.lua
+features\MinimapButtons.lua
+core\Mouseover.lua
 Kong.lua
+core\ConfigAPI.lua
+core\FrameChanges.lua
 CommandLine.lua

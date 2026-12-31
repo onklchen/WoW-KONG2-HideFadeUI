@@ -1,15 +1,57 @@
-## Interface: 11509, 16001, 120105
-## Version: 2.0.0-rc7
+## Interface: 11509, 16001, 120107
+## Version: 2.0.0-alpha.1.10
 ## Title: Kong Config
-## Author: Xentaros
-## Notes: A GUI for configuring Kong.
+## Author: onkl (Original Addon by Xentaros)
+## Notes: Fades UI regions in and out based on user-specified conditions. /kong
+## IconTexture: Interface\Icons\ability_ambush
+
+## Category: User Interface
+## Category-enUS: User Interface
+## Category-deDE: Benutzerinterface
+## Category-esES: Interfaz de usuario
+## Category-esMX: Interfaz de usuario
+## Category-frFR: Interface utilisateur
+## Category-itIT: Interfaccia utente
+## Category-koKR: 사용자 인터페이스
+## Category-ptBR: Interface do usuário
+## Category-ruRU: Интерфейс пользователя
+## Category-zhCN: 用户界面
+## Category-zhTW: 使用者介面
+
 ## Dependencies: Kong
 ## LoadOnDemand: 1
+## SavedVariables: KongConfig_DB
 
-libs\AceGUI-3.0\AceGUI-3.0.xml
-libs\AceGUIWidget-CollapsibleGroup.lua
-libs\AceGUIWidget-EasyMenuDropDown.lua
-libs\ConditionEditor.lua
-
-FrameBlacklist.lua
+native\Model.lua
+providers\Compatibility.lua
+native\Presentation.lua
+native\Catalog.lua
+native\FrameCatalog.lua
+native\RuleLinks.lua
+native\Templates.lua
+native\Storage.lua
+native\Style.lua
+native\Layout.lua
+native\Controls.lua
+native\Autocomplete.lua
+native\Artwork.lua
+native\Sidebar.lua
+native\Editor.lua
+native\RuleTree.lua
+native\Rules.lua
+native\MouseoverGroups.lua
+native\QuickConditions.lua
+native\Behavior.lua
+native\Visibility.lua
+native\Window.lua
+native\Inspector.lua
+native\Diagnostics.lua
+native\FrameDiscovery.lua
+native\PickerLayers.lua
+native\PickerHidden.lua
+native\Picker.lua
+providers\Bars.lua
+native\FrameSearch.lua
+native\Presets.lua
 KongConfig.lua
+native\Changes.lua

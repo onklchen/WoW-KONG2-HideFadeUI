@@ -1,1496 +1,1260 @@
-local KONG_CONFIG_COLUMN_WIDTH = 166
-local COLOR_UNREGISTERED = {.3, .3, 1, .7}
-local COLOR_REGISTERED = {.3, 1, .3, .7}
-local COLOR_SELECTED = {1, .3, .6, .7}
-local COLOR_BORDER_SELECTED = {1, 1, 0, 1}
-local COLOR_BORDER_DESELECTED = {1, 1, 1, 1}
-local MIN_SIZE = 30
-local COVER_BUTTON_BACKDROP = {
-    bgFile = "Interface/Tooltips/UI-Tooltip-Background", 
-    edgeFile = "Interface/Buttons/WHITE8X8", 
-    edgeSize=1
-}
-local SLIDER_VALUE_NA = "-"
-local TRIGGERS = "triggers" -- the array of triggers
-local FIELD = "field" -- the trigger field
-local TITLE = "title" -- the widget label
-local TOOLTIP = "tooltip" -- the widget tooltip
-local OWNER = "owner" -- anchor of the tooltip
-local VALID = "valid" -- is the macro well formed
-local FRAME = "frame" -- last frame to run a memory scan for
-local UPDATE = "update" -- the widget update method
-local ANCHOR = "anchor" -- the tooltip anchor location
-local FADE_OUT_TIME = "Fade Out Time (sec)"
-local FADE_IN_TIME = "Fade In Time (sec)"
-local FADE_OUT_DELAY = "Fade Out Delay (sec)"
-local SHOWN_ALPHA = "Shown Alpha"
-local BRING_TO_FRONT = "Bring to Front |cFF00AAFF[Wheel Down]|r"
-local SEND_TO_BACK = "Send to Back |cFF00AAFF[Wheel Up]|r"
-local CONFIGURE_CHILDREN = "Configure Children"
-local CONFIGURE_PARENT = "Configure Parent"
-local CANCEL = "|TInterface/Buttons/UI-GroupLoot-Pass-Up:0:0:0:1|t Cancel"
+-- Manage frame selection, pending drafts and the configuration window.
+local _, UI = ...
+local M, W, S = UI.Model, UI.Controls, UI.Storage
+local api, R, T, G = M.api, UI.Rules, UI.RuleLinks, UI.MouseoverGroups
+UI.additions, UI.removals, UI.drafts, UI.issues, UI.tab = {}, {}, {}, {}, "Behavior"
+UI.pendingByRegion, UI.removedPicks = {}, {}
+local defaultEntry = {defaults = true, index = "__KongDefaultVisibility", label = "Default Visibility"}
 
-
-local AceGUI = LibStub("AceGUI-3.0")
-local LibUSC = LibStub("LibUserSpecifiedConditions")
-
-local Dropdown = LibStub("AceGUI-3.0"):Create("EasyMenuDropDown")
-
--- Works in Classic Era, Forever and Retail. In Midnight, mouse focus can
--- become a secret value for regions with protected anchoring information.
--- Only the /kong picker uses this list; frame fading and profiles are unchanged.
-local function IsFrameBlacklisted(frame)
-    if not frame then return false end
-    local name = frame:GetName()
-    if issecretvalue and issecretvalue(name) then return false end
-    return name ~= nil and KongConfig_FrameBlacklist[name] == true
+local function EntryKey(entry)
+    return entry.key or entry.saved or entry.index
 end
+UI.EntryKey = EntryKey
 
-local function CoverButtonIsMouseOver(frame)
-    local over = frame:IsMouseOver()
-    if issecretvalue and issecretvalue(over) then
-        return false
+local function PendingCount()
+    local count = #UI.additions + (next(G.changes) and 1 or 0)
+    for _ in pairs(UI.removals) do count = count + 1 end
+    for entryKey in pairs(UI.drafts) do
+        if not UI.removals[entryKey] then count = count + 1 end
     end
-    return over == true
+    if UI.editing and UI.selected and not UI.selected.temporary
+        and not UI.drafts[EntryKey(UI.selected)] and not UI.removals[EntryKey(UI.selected)] then
+        count = count + 1
+    end
+    return count
 end
 
-KongConfig_SelectedFrames = {}
-KongConfig_Frames = {}
-KongConfig_NumFrames = 0
+function UI.HasPending()
+    return PendingCount() > 0
+end
 
-local Kong_UnloadOriginal = Kong_Unload
-function Kong_Unload()
+local function FadeStatus(box)
+    local elapsed = GetTime() - box.fadeAt
+    if elapsed >= .1 then UI.Status()
+    elseif elapsed >= 0 then box:SetAlpha(1 - elapsed / .1) end
+end
 
-    if KongConfig then
-        for i=#KongConfig_ConditionsGroup.children,1,-1 do
-            local Panel = KongConfig_ConditionsGroup.children[i]
-            local PanelTriggers = Panel:GetUserData("Triggers")
-            
-            -- For each trigger that was being configured in the panel
-            for j=#PanelTriggers,1,-1 do
-                local found = false
-                local PanelTrigger = PanelTriggers[j]
-                
-                Panel:GetUserData("ConditionEditor"):RemoveCondition(PanelTrigger.Condition)
-                tremove(PanelTriggers, j)
-            end
-            
-            AceGUI:Release(tremove(KongConfig_ConditionsGroup.children, i))
+function UI.Status(text, success)
+    UI.message = text or ""
+    local window = UI.window
+    if not window then return end
+    local box = window.statusBox
+    W.HideTooltip(box)
+    box.help = UI.message
+    box:EnableMouse(UI.message ~= "")
+    box:SetAlpha(1)
+    box.fadeAt = success and GetTime() + 3 or nil
+    box:SetScript("OnUpdate", success and FadeStatus or nil)
+    window.status:SetText(UI.message)
+    local color = UI.HasPending() and W.colors.warning or success and W.colors.success or W.colors.muted
+    window.status:SetTextColor(unpack(color))
+end
+
+function UI.UpdateActions()
+    local count = PendingCount()
+    local suffix = count > 0 and (" (" .. count .. ")") or ""
+    UI.window.apply.label:SetText("Apply" .. suffix)
+    UI.window.apply:SetEnabled(count > 0)
+    UI.window.revert:SetEnabled(count > 0)
+    UI.window.feedback(count > 0)
+end
+
+local function PendingText()
+    local entry = UI.selected
+    local issue = entry and UI.issues[EntryKey(entry)]
+    UI.Status(issue and (entry.label .. " - " .. issue) or "Pending changes")
+    UI.UpdateActions()
+end
+
+local function PaintDefaultTile()
+    local entry, row = defaultEntry, UI.window.defaultVisibility
+    local pending, issue = UI.drafts[EntryKey(entry)], UI.issues[EntryKey(entry)]
+    UI.Sidebar.PaintTile(row, UI.selected and UI.selected.defaults or false,
+        issue and "danger" or pending and "warning" or nil)
+    row.help = "Visibility and fade defaults for the active profile"
+        .. (pending and "\nPending changes" or "") .. (issue and ("\n" .. issue) or "")
+end
+
+function UI.GroupsChanged()
+    UI.RefreshList()
+    UI.RenderPanel()
+    PendingText()
+end
+
+function UI.MarkDirty()
+    if UI.groupView then
+        G.MarkDirty()
+        PendingText()
+        UI.UpdateInspector()
+        return
+    end
+    local entry = UI.selected
+    local first = not UI.dirty or UI.issues[EntryKey(entry)] ~= nil
+    UI.issues[EntryKey(entry)] = nil
+    if entry.temporary then
+        entry.draft = UI.draft
+    else
+        local pending = UI.drafts[EntryKey(entry)] or {entry = entry}
+        pending.draft = UI.draft
+        UI.drafts[EntryKey(entry)] = pending
+    end
+    UI.dirty = true
+    if first then
+        if entry.defaults then PaintDefaultTile() else UI.Sidebar.UpdatePending(EntryKey(entry)) end
+    end
+    PendingText()
+    UI.UpdateInspector()
+end
+
+function UI.InputChanged(edit)
+    UI.invalidInput = nil
+    if edit:GetText() == edit.lastCommitted then UI.EndInput(edit); return end
+    UI.editing = edit
+    PendingText()
+end
+
+function UI.EndInput(edit)
+    if UI.editing ~= edit then return end
+    UI.editing = nil
+    if not UI.HasPending() then UI.Status() end
+    UI.UpdateActions()
+end
+
+function UI.FlushEdits()
+    UI.Editor.Flush()
+    UI.Visibility.Flush()
+    G.Flush()
+end
+
+local function GroupsFor(frameKey)
+    return frameKey ~= nil and api.GroupNames(frameKey) or {}
+end
+
+function UI.GroupNames()
+    local names = {}
+    for _, name in ipairs(api.GroupNames()) do names[name] = true end
+    for entryKey, pending in pairs(UI.drafts) do
+        if not UI.removals[entryKey] then
+            for _, name in ipairs(pending.draft.groups) do names[name] = true end
         end
     end
-    
-    Kong_UnloadOriginal()
-end
-
-local function Simplify(str)
-
-    str = gsub(str, "%[\"", ".")
-    str = gsub(str, "\"%]", "")
-    str = gsub(str, ":GetParent%(%)", "Parent")
-    return string.sub(str, 2)
-end                    
-
-function KongConfig_Error(str, ...)
-    KongConfig:SetStatusText("|cFFFF2222Error:|r "..string.format(str, ...))
-end
-
-function KongConfig_Warning(str, ...)
-    KongConfig:SetStatusText("|cFFFF9922Warning:|r "..string.format(str, ...))
-end
-
-local Kong_ErrorOriginal
-local Kong_WarningOriginal
-function KongConfig_Show()
-
-    if (not KongConfig) or (not KongConfig:IsVisible()) then
-    
-        -- Display registered frames
-        for Frame in pairs(Kong_Frames) do
-            Kong_Fade(Frame, 1, 1, 0)
-        end
-    
-        -- Redirect errors and warnings to the status bar
-        Kong_ErrorOriginal = Kong_Error
-        Kong_Error = KongConfig_Error
-        Kong_WarningOriginal = Kong_Warning
-        Kong_Warning = KongConfig_Warning
+    for _, entry in ipairs(UI.additions) do
+        for _, name in ipairs(entry.draft and entry.draft.groups or {}) do names[name] = true end
     end
-    
-    KongConfig_CreateComponents()
-    KongConfig_AutoExpandAndCollapse()
-    KongConfig:Show()
-    
-    -- Create the cover buttons
-    KongConfig_CreateChildCoverButtons(UIParent)
-    for Frame in pairs(Kong_Frames) do
-        local Parent = Frame:GetParent()
-        if Parent ~= UIParent then
-            KongConfig_CreateChildCoverButtons(Parent)
-            
-            -- Hide unregistered parents of registered Kong frames
-            while Parent and Parent ~= UIParent do
-                if KongConfig_Frames[Parent] and not Kong_Frames[Parent] then
-                    KongConfig_Frames[Parent]:Hide()
-                end
-                Parent = Parent:GetParent()
-            end
-        end
-    end
-    
-    -- Deselect any frames that are no longer onscreen for configuration
-    for _, PreviouslySelectedFrame in pairs(KongConfig_SelectedFrames) do
-        if not PreviouslySelectedFrame:IsShown() then
-            KongConfig_SelectedFrames[PreviouslySelectedFrame] = nil
-        end
-    end
-    
-    -- Make sure the config frame is on top
-    KongConfig.frame:SetFrameStrata("DIALOG")
-    KongConfig.frame:SetFrameLevel(KongConfig_NumFrames)
-    
-    -- Update the config widgets' states
-    KongConfig_UpdateComponents()
-    
+    return names
 end
 
-function KongConfig_CreateChildCoverButtons(Frame)
-    for _, Child in pairs({Frame:GetChildren()}) do
-        if not Child:IsForbidden() and not Child:IsAnchoringRestricted()
-            and not Child:IsObjectType("GameTooltip") then
-            if Child:IsShown() and Child ~= KongConfig.frame then
-                if IsFrameBlacklisted(Child) then
-                    -- Skip the excluded frame, not its selectable children.
-                    KongConfig_CreateChildCoverButtons(Child)
-                else
-                    KongConfig_CreateCoverButton(Child)
-                end
-            end
-        end
+function UI.PathLabel(frameKey)
+    if type(frameKey) ~= "string" then return "Unnamed region - session only" end
+    return frameKey:gsub('%["([%a_][%w_]*)"%]', ".%1"):gsub("^%.", "")
+end
+
+function UI.CurrentRegion(entry)
+    return entry.key and api.EditRegion(entry.key)
+end
+
+function UI.EntryCurrent(entry)
+    if entry.group then return entry == UI.selected and UI.groupView and G.selected == entry.group end
+    if entry.temporary then return not api.Registered(entry.region) end
+    if entry.defaults then return entry.revision == api.DefaultsVersion() end
+    return api.CheckEdit(entry.key, entry.revision, UI.CurrentRegion(entry), entry.saved)
+end
+
+-- List entries describe one observed state. Refreshing the list must not
+-- silently refresh a pending draft or an already open confirmation dialog.
+local function FrameEntry(region, saved, frameKey, label)
+    local editKey, revision = api.EditTarget(region, saved)
+    return {region = region, saved = saved, index = frameKey, label = label,
+        key = editKey, revision = revision, loadIssue = saved and api.PendingIssue(saved)}
+end
+UI.FrameEntry = FrameEntry
+
+local function ClearDraft()
+    R.Reset()
+    UI.selected, UI.draft, UI.dirty = nil, nil, false
+    UI.editing, UI.invalidInput = nil, nil
+end
+
+local function ClearPending()
+    UI.additions, UI.removals, UI.drafts, UI.issues = {}, {}, {}, {}
+    UI.pendingByRegion, UI.removedPicks = {}, {}
+    G.changes, G.version = {}, nil
+end
+
+function UI.SyncProfile()
+    local profile = api.Profile()
+    local changed = UI.profileRecord and UI.profileRecord ~= profile
+    UI.profileRecord = profile
+    if changed then
+        UI.Picker.Stop()
+        UI.FrameSearch.Close()
+        UI.FrameDiscovery.Reset()
+        UI.Picker.SidebarHover()
+        ClearDraft(); ClearPending()
+        UI.groupView, G.selected = nil, nil
+    end
+    return changed
+end
+
+function UI.DropAddition(entry)
+    UI.pendingByRegion[entry.region] = nil
+    for index, item in ipairs(UI.additions) do
+        if item == entry then table.remove(UI.additions, index); break end
     end
 end
 
-function KongConfig_CreateCoverButton(Frame)
+-- A failed live export must not fall through to an outdated saved record.
+local function ReadRecord(entry, region)
+    if entry.defaults then return {TriggerDefaults = M.Copy(api.Defaults())} end
+    if region then return api.Export(region) end
+    return M.Copy(entry.saved)
+end
 
-    -- All entry points (including context menus) honor the same blacklist.
-    if IsFrameBlacklisted(Frame) then
-        local oldCover = KongConfig_Frames[Frame]
-        if oldCover then
-            oldCover:Hide()
-            KongConfig_SelectedFrames[oldCover] = nil
+-- Flush the current editor before switching frames. A profile change invalidates
+-- the requested selection and any draft from the old profile.
+function UI.Select(entry, discard)
+    UI.FlushEdits()
+    if UI.SyncProfile() then
+        W.ClosePopups()
+        UI.RefreshList()
+        UI.RenderPanel(true)
+        UI.UpdateActions()
+        UI.Status("Profile changed - unsaved changes discarded")
+        return
+    end
+    local previous, inputIssue = UI.selected, UI.invalidInput
+    local same = UI.selected and EntryKey(UI.selected) == EntryKey(entry)
+    if same and UI.dirty and not discard then return end
+    -- Prefer the pending entry and its draft together. A stale list entry can be
+    -- refreshed only if it still identifies the same edit target.
+    local pending = UI.drafts[EntryKey(entry)]
+    if pending then
+        entry = pending.entry
+    elseif entry.defaults then
+        entry.revision = api.DefaultsVersion()
+    elseif not entry.temporary and not UI.EntryCurrent(entry) then
+        local current = UI.CurrentRegion(entry)
+        local frameKey = current and api.FramePathFor(current) or entry.saved and entry.saved.index
+        local fresh
+        if current then
+            fresh = FrameEntry(current, nil, frameKey, UI.PathLabel(frameKey))
+        elseif entry.saved then
+            UI.RefreshList()
+            fresh = UI.listSnapshot and UI.listSnapshot.saved[entry.saved]
         end
-        return nil
+        if not fresh or fresh.key ~= entry.key or not UI.EntryCurrent(fresh) then
+            UI.Status(api.StaleEdit)
+            return
+        end
+        entry = fresh
+    end
+    local draft = pending and pending.draft or entry.temporary and entry.draft
+    local region = not entry.defaults and UI.CurrentRegion(entry) or nil
+    local issue = entry.saved and api.PendingIssue(entry.saved)
+    local brokenSettings = issue and issue.kind == "settings"
+    entry.loadIssue = issue
+    if brokenSettings then draft = nil end
+    if not draft and not brokenSettings then
+        local record, reason = ReadRecord(entry, region)
+        if not record then UI.Status(reason or "Frame is no longer available"); return end
+        draft = {record = record, groups = entry.defaults and {} or region and api.Groups(region) or GroupsFor(record.index)}
+    end
+    W.ClosePopups()
+    R.Reset()
+    if not same and not entry.defaults then UI.tab = UI.preferredFrameTab or "Behavior" end
+    if UI.tab == "Members" then UI.tab = "Behavior" end
+    UI.selected, UI.groupView = entry, nil
+    if not entry.defaults and not entry.temporary then entry.region = region end
+    UI.draft = draft
+    if draft and not entry.defaults then T.Remember(draft.record) end
+    UI.dirty = entry.temporary == true or pending ~= nil
+    UI.editing, UI.invalidInput = nil, nil
+    UI.RefreshList()
+    UI.RenderPanel(not same)
+    if UI.HasPending() then PendingText()
+    else UI.UpdateActions(); UI.Status() end
+    if not same and previous and inputIssue and not UI.issues[EntryKey(entry)] then
+        UI.Status(previous.label .. " - " .. inputIssue)
+    end
+end
+
+function UI.SelectDefaults() UI.Select(defaultEntry) end
+
+-- Keep group navigation out of frame persistence and removal lists.
+function UI.SelectGroups(id)
+    UI.FlushEdits()
+    local changed = UI.SyncProfile()
+    W.ClosePopups()
+    ClearDraft()
+    UI.groupView = true
+    if not changed and id then G.selected = id end
+    UI.Sidebar.ExpandGroups()
+    UI.RefreshList()
+    UI.Sidebar.RevealGroup(G.selected)
+    UI.RenderPanel(true)
+    UI.UpdateActions()
+    UI.Status(UI.HasPending() and "Pending changes" or nil)
+end
+-- Use draft rules for the trigger-only label when a pending source supersedes the live frame.
+function UI.GroupMemberSettings(entry)
+    local entryKey = EntryKey(entry)
+    local pending = UI.drafts[entryKey]
+    local draft = pending and pending.draft or entry.draft
+    local region = UI.CurrentRegion(entry)
+    if region and not draft and not next(G.changes) then return api.Groups(region), true, api.TriggerOnly(region), api.RecordForFrame(region) end
+    local record = draft and draft.record or entry.saved or entry.record or region and api.RecordForFrame(region)
+    local mouse = record and record.mouseoverEnabled
+    if record and record.followGroup then
+        local enabled, _, reveal = G.State(record.followGroup)
+        if enabled then mouse = reveal end
+    end
+    local triggerOnly = record and record.managementEnabled ~= false and not record.justHide
+        and mouse == false and (region ~= nil or entry.temporary)
+    return draft and draft.groups or GroupsFor(entry.index), record ~= nil, triggerOnly, record
+end
+
+-- Stage membership on the frame's existing draft to preserve unrelated edits.
+-- Temporary entries carry their own draft until the frame is created.
+local function EditMember(entry, change)
+    -- A new pick can reuse the same path after Revert. Check the original draft first.
+    if entry.temporary and UI.pendingByRegion[entry.region] ~= entry then return end
+    local entryKey = EntryKey(entry)
+    if UI.removals[entryKey] or entry.loadIssue and entry.loadIssue.kind == "settings" then return end
+    local selected = not UI.groupView and UI.selected and EntryKey(UI.selected) == entryKey
+    local pending = UI.drafts[entryKey]
+    if pending then entry = pending.entry elseif selected then entry = UI.selected end
+    if not UI.EntryCurrent(entry) then UI.Status(api.StaleEdit); return end
+    local draft = pending and pending.draft or entry.draft or selected and UI.draft
+    local region = UI.CurrentRegion(entry)
+    if not draft then
+        local record, reason = ReadRecord(entry, region)
+        if not record then UI.Status(reason or "Frame is no longer available"); return end
+        draft = {record = record, groups = region and api.Groups(region) or GroupsFor(entry.index)}
     end
 
-    local configName = "KongConfig_"..(Frame:GetName() or tostring(Frame))
-    if not KongConfig_Frames[Frame] then
-        local CoverButton
-		
-		CoverButton = CreateFrame("Button", configName, nil, "BackdropTemplate")
-        CoverButton:SetFrameStrata("DIALOG")
-        CoverButton:SetFrameLevel(KongConfig_NumFrames)
-        CoverButton:SetBackdrop(COVER_BUTTON_BACKDROP)
-        CoverButton:SetHighlightTexture("Interface\\FullScreenTextures\\OutOfControl", "ADD");
-        CoverButton.uiFrame = Frame
-        
-        -- Mouse wheel used to change frame level
-        CoverButton:EnableMouseWheel(true)
-        CoverButton:SetScript("OnMouseWheel", KongConfig_CoverButton_OnMouseWheel)
-        
-        CoverButton:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-        CoverButton:SetScript("OnClick", KongConfig_CoverButton_OnClick)
-        
-        local text1 = CoverButton:CreateFontString(configName.."Title", "ARTWORK", "GameFontNormal")
-        text1:SetPoint("CENTER")
-        text1:SetTextColor(1, 1, 1, 1)
-        if Kong_Frames[Frame] then
-            text1:SetText(Simplify(Kong_Frames[Frame].index))
+    if not change(draft) then return end
+    if entry.temporary then
+        entry.draft = draft
+    elseif not pending then
+        UI.drafts[entryKey] = {entry = entry, draft = draft}
+    end
+    if selected then UI.draft, UI.dirty = draft, true end
+    UI.issues[entryKey] = nil
+    return true
+end
+
+function UI.ChangeGroupMember(entry, id, add, force)
+    return EditMember(entry, function(draft)
+        local slot
+        for i, name in ipairs(draft.groups) do
+            if name == id then slot = i; break end
+        end
+        if force then
+            if not slot or draft.record.followGroup == id then return end
+            G.RememberSource(draft, id)
+            draft.record.followGroup = id
+        elseif add then
+            if slot then return end
+            G.Join(draft.record, id, true)
+            draft.groups[#draft.groups + 1] = id
+            table.sort(draft.groups)
+        elseif slot then
+            table.remove(draft.groups, slot)
+            G.Join(draft.record, id, false)
         else
-            text1:SetText(Simplify(Kong_FindGlobalIndex(Frame) or " <noname>"))
+            return
         end
-        
-        KongConfig_Frames[Frame] = CoverButton
-        KongConfig_NumFrames = KongConfig_NumFrames + 1
-		
-    else
-        KongConfig_Frames[Frame]:Show()
-    end
-    
-    -- Distinguish between registered and unregistered frames
-    if KongConfig_SelectedFrames[KongConfig_Frames[Frame]] then
-        KongConfig_Frames[Frame]:SetBackdropColor(unpack(COLOR_SELECTED))
-    elseif Kong_Frames[Frame] then 
-        KongConfig_Frames[Frame]:SetBackdropColor(unpack(COLOR_REGISTERED))
-    else
-        KongConfig_Frames[Frame]:SetBackdropColor(unpack(COLOR_UNREGISTERED))
-    end
-    
-    -- Expand config frame if too small
-    local xoff, yoff = 0, 0
-    if Frame:GetWidth() < MIN_SIZE then
-        xoff = (MIN_SIZE-Frame:GetWidth())/2
-    end
-    if Frame:GetHeight() < MIN_SIZE then
-        yoff = (MIN_SIZE-Frame:GetHeight())/2
-    end
-    KongConfig_Frames[Frame]:SetPoint("TOPLEFT", Frame, "TOPLEFT", -xoff, yoff)
-    KongConfig_Frames[Frame]:SetPoint("BOTTOMRIGHT", Frame, "BOTTOMRIGHT", xoff, -yoff)
-    return KongConfig_Frames[Frame]
+
+        G.CheckForce(draft)
+        return true
+    end)
 end
 
-function KongConfig_OnClose()
-       
-    Dropdown:Close()
-    
-    for child, frame in pairs(KongConfig_Frames) do
-        frame:Hide()
-    end
-    
-    -- Restore the original error display
-    Kong_Error = Kong_ErrorOriginal
-    Kong_Warning = Kong_WarningOriginal
-    
-    -- Re-hide registered frames
-    for Frame in pairs(Kong_Frames) do
-        Kong_CalculateFadeOut(Frame);
-    end
-    
-    if not Kong_Settings.enabled then
-        Kong_Warning("Kong is currently disabled. Use |cFF33FF99/kong toggle|r to enable it.")
-    end
+function UI.CycleMember(entry, id)
+    if not UI.groupView or G.selected ~= id then return end
+    UI.FlushEdits()
+    if EditMember(entry, function(draft) return G.Cycle(draft, id) end) then UI.GroupsChanged() end
 end
 
-function KongConfig_ToggleChecked(self)
-    local value = self:GetValue()
-    if self.tristate then
-        --cycle in [greyed,] checked, unchecked order
-        if value then
-            self:SetValue(false)
-        elseif value == nil then
-            self:SetValue(true)
-        else
-            self:SetValue(nil)
+function UI.ToggleManagement(entry)
+    UI.FlushEdits()
+    if not EditMember(entry, function(draft)
+        draft.record.managementEnabled = draft.record.managementEnabled == false
+        return true
+    end) then return end
+    UI.Sidebar.UpdatePending(EntryKey(entry))
+    PendingText()
+    UI.Picker.RefreshConfigHighlight()
+    if UI.groupView or UI.selected and EntryKey(UI.selected) == EntryKey(entry) then UI.RenderPanel() end
+end
+
+function UI.SetTab(name)
+    if UI.TabLocked(name) or (UI.selected and UI.selected.defaults) then return end
+    if not UI.groupView then UI.preferredFrameTab = name end
+    if UI.tab == name then return end
+    UI.FlushEdits()
+    W.ClosePopups()
+    UI.tab = name
+    UI.RenderPanel(true)
+end
+
+function UI.SetManagement(checked)
+    if not UI.draft or UI.selected.defaults then return end
+    if checked ~= (UI.draft.record.managementEnabled ~= false) then UI.ToggleManagement(UI.selected) end
+end
+
+local function StageAddition(region, path, preset, fromPicker)
+    -- Only a second world click can set aside a draft. Explicit presets and
+    -- search results always start fresh, even if they resolve to the same frame.
+    local entry = fromPicker and UI.removedPicks[region]
+    UI.removedPicks[region] = nil
+    if not entry or entry.index ~= path then
+        local record = preset or M.NewRecord()
+        record.index = path or {}
+        entry = {temporary = true, region = region, index = record.index, record = record,
+            label = path and UI.PathLabel(path) or "Unnamed region",
+            draft = {record = M.Copy(record), groups = GroupsFor(record.index), newPath = path}}
+    end
+    local previous = UI.additions[#UI.additions]
+    entry.order = previous and previous.order + 1 or 1
+    UI.additions[#UI.additions + 1] = entry
+    UI.pendingByRegion[region] = entry
+    return entry
+end
+
+-- Presets preflight the complete selection before staging. Select and rebuild
+-- the sidebar once, after all ordinary drafts are visible to Apply and Revert.
+function UI.StagePreset(members, group, source)
+    local first
+    for _, member in ipairs(members) do
+        local entry = StageAddition(member.region, member.path, member.record)
+        if group then
+            entry.draft.groups[#entry.draft.groups + 1] = group
+            if member.follow then entry.draft.record.followGroup = group end
         end
-    else
-        self:SetValue(not self:GetValue())
+        first = first or entry
     end
+    if first and source then G.Keep(group, source) end
+    if first then UI.Select(first, true) end
+    return first
 end
 
-local function NegateBoolean(value)
-
-    if string.sub(value, 1, 2) == "no" then
-        return string.sub(value, 3)
-    else
-        return "no"..value
+function UI.PickRegion(region, explicitPath, preset, fromPicker, selectOnly)
+    if api.IsReservedRegion(region) or not api.CanReadRegion(region) then
+        UI.Status("This frame cannot be managed")
+        return nil, UI.message
     end
-end
-
--- GUI Setup ---------------------------------------------------------------------------------------
-function KongConfig_CreateComponents()
-
-    if not KongConfig then
-    
-        -- Create a container frame
-        KongConfig = AceGUI:Create("Frame")
-        KongConfig:SetTitle("Kong Configuration")
-        KongConfig:SetStatusText("Status Bar")
-        KongConfig:SetLayout("Flow")
-        KongConfig:SetWidth(264)
-        KongConfig:SetHeight(472)
-        KongConfig:SetStatusText("")
-        KongConfig.frame:SetScript("OnUpdate", KongConfig_OnUpdate);
-		if ( KongConfig.frame.SetResizeBounds ~= nil ) then
-			 KongConfig.frame:SetResizeBounds(264, 264)
-		else
-			 KongConfig.frame:SetMinResize(264, 264) -- Classic
-		end
-        tinsert(UISpecialFrames, "KongConfig")
---KongConfig:SetPoint("TOPLEFT", 0, -7)
-        
-        -- Make it opaque
-        local kongback = KongConfig.frame:GetBackdrop()
-        kongback.bgFile = "Interface\\ChatFrame\\ChatFrameBackground"
-        KongConfig.frame:SetBackdrop(kongback)
-        KongConfig.frame:SetBackdropColor(0, 0, 0, 1)
-
-        -- Register for cleanup
-        KongConfig:SetCallback("OnClose", KongConfig_OnClose)
-
-        -- Fade CheckBox
-        KongConfig_FadeCheckBox = AceGUI:Create("CheckBox")
-        KongConfig_FadeCheckBox:SetWidth(205)
-        --KongConfig_FadeCheckBox:SetHeight(12)
-        --KongConfig_FadeCheckBox.text:SetJustifyH("RIGHT")
-        KongConfig_FadeCheckBox:SetLabel("Hide Selected Frame(s)")
-        KongConfig_FadeCheckBox:SetCallback("OnValueChanged", KongConfig_FadeCheckBox_OnValueChanged)
-        KongConfig_FadeCheckBox:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-        KongConfig_FadeCheckBox:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-        KongConfig_FadeCheckBox:SetUserData(TOOLTIP, "Registers the selected frame(s) to be controlled by Kong")
-        --KongConfig_FadeCheckBox.frame:SetHitRectInsets(0,0,0,-15)
-        KongConfig_FadeCheckBox.ToggleChecked = KongConfig_ToggleChecked
-        
-        -- General Settings Scroll pane
-        KongConfig_ScrollFrame = AceGUI:Create("ScrollFrame")
-        KongConfig_ScrollFrame:SetFullWidth(true)
-        KongConfig_ScrollFrame:SetFullHeight(true)
-        KongConfig_ScrollFrame:SetLayout("List")
-        
-        KongConfig_CreateDefaultComponents()
-        KongConfig_ScrollFrame:AddChild(KongConfig_DefaultsGroup)
-        
-        KongConfig_ConditionsCategoryGroup = AceGUI:Create("CollapsibleGroup")
-        KongConfig_ConditionsCategoryGroup:SetLayout("List")
-        KongConfig_ConditionsCategoryGroup:SetTitle("Show When")
-        KongConfig_ConditionsCategoryGroup:SetFullWidth(true)
-        KongConfig_ScrollFrame:AddChild(KongConfig_ConditionsCategoryGroup)
-        
-        KongConfig_ConditionsGroup = AceGUI:Create("SimpleGroup")
-        KongConfig_ConditionsGroup:SetLayout("List")
-        KongConfig_ConditionsGroup:SetFullWidth(true)
-        KongConfig_ConditionsCategoryGroup:AddChild(KongConfig_ConditionsGroup)
-        
-        KongConfig_AddConditionButton = AceGUI:Create("Button")
-        KongConfig_AddConditionButton:SetText("|TInterface\\LFGFrame\\LFGRole:16:16:0:0:64:16:48:64:0:16|t Add New Condition")
-        KongConfig_AddConditionButton:SetWidth(188)
-        KongConfig_AddConditionButton:SetHeight(20)
-        KongConfig_AddConditionButton:SetUserData(TITLE, "Add New Condition")
-        KongConfig_AddConditionButton:SetUserData(TOOLTIP, 
-            "Creates a new condition that, when met, will cause the selected frame(s) to fade in.")
-        KongConfig_AddConditionButton:SetUserData(ANCHOR, "ANCHOR_BOTTOM")
-        KongConfig_AddConditionButton:SetCallback("OnClick",KongConfig_AddConditionButton_OnClick)
-        KongConfig_AddConditionButton:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-        KongConfig_AddConditionButton:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-        KongConfig_ConditionsCategoryGroup:AddChild(KongConfig_AddConditionButton)
-        
-        KongConfig_CreateMouseoverGroupComponents()
-        KongConfig_ScrollFrame:AddChild(KongConfig_MouseoverGroupsGroup)
-        
-        KongConfig_CreateAdvancedComponents()
-        KongConfig_ScrollFrame:AddChild(KongConfig_AdvancedGroup)
-        
-        -- Main panel
-        KongConfig:AddChild(KongConfig_FadeCheckBox)
-        KongConfig:AddChild(KongConfig_ScrollFrame)
+    UI.FlushEdits()
+    if UI.SyncProfile() then
+        UI.ShowSelection(nil)
+        UI.Status("Profile changed - unsaved changes discarded")
+        return nil, UI.message
     end
-    
-    -- Set the initial state of these frames
-    KongConfig_UpdateComponents() 
-end
-
-function KongConfig_CreateDefaultComponents()
-
-    KongConfig_DefaultsGroup = AceGUI:Create("CollapsibleGroup")
-    KongConfig_DefaultsGroup:SetFullWidth(true)
-    KongConfig_DefaultsGroup:SetLayout("Flow")
-    KongConfig_DefaultsGroup:SetTitle("Defaults")
-    KongConfig_DefaultsGroup:SetCollapsed(true)
-    
-    local Triggers = {}
-    KongConfig_DefaultsGroup:SetUserData(TRIGGERS, Triggers)
-    
-    -- Hidden Alpha
-    KongConfig_HiddenAlphaCheckBox, KongConfig_HiddenAlphaSlider, KongConfig_HiddenAlphaGroup = 
-        KongConfig_CreateTriggerSliderGroup("Hidden Alpha", Triggers, "alphaOut", 
-        "The transparency of the selected frame(s) when hidden by Kong")
-    KongConfig_HiddenAlphaSlider:SetIsPercent(true)
-    KongConfig_HiddenAlphaSlider:SetSliderValues(0, 1, .01)
-    
-    
-    -- Shown Alpha
-    KongConfig_ShownAlphaCheckBox, KongConfig_ShownAlphaSlider, KongConfig_ShownAlphaGroup = 
-        KongConfig_CreateTriggerSliderGroup(SHOWN_ALPHA, Triggers, "alphaIn",
-        "The default transparency of the selected frame(s) when shown by Kong. This can be overridden on a per-condition basis below.")
-    KongConfig_ShownAlphaSlider:SetIsPercent(true)
-    KongConfig_ShownAlphaSlider:SetSliderValues(0, 1, .01)
-    
-    -- Fade In
-    KongConfig_FadeInCheckBox, KongConfig_FadeInSlider, KongConfig_FadeInGroup = 
-        KongConfig_CreateTriggerSliderGroup(FADE_IN_TIME, Triggers, "secondsIn", 
-        "The default duration over which to fade in the selected widget(s). This can be overridden on a per-condition basis below.")
-    KongConfig_FadeInSlider:SetSliderValues(0, 10, .1)
-
-    -- Fade Out
-    KongConfig_FadeOutCheckBox, KongConfig_FadeOutSlider, KongConfig_FadeOutGroup = 
-        KongConfig_CreateTriggerSliderGroup(FADE_OUT_TIME, Triggers, "secondsOut",
-        "The default duration over which to fade out the selected widget(s). This can be overridden on a per-condition basis below.")
-    KongConfig_FadeOutSlider:SetSliderValues(0, 10, .1)
-
-    -- Fade Out Delay 
-     KongConfig_FadeOutDelayCheckBox, KongConfig_FadeOutDelaySlider, KongConfig_FadeOutDelayGroup = 
-        KongConfig_CreateTriggerSliderGroup(FADE_OUT_DELAY, Triggers, "secondsTillOut",
-        "The default duration before which to fade out the selected widget(s). This can be overridden on a per-condition basis below.")
-    KongConfig_FadeOutDelaySlider:SetSliderValues(0, 60, 1)
-	
-    KongConfig_DefaultsGroup:AddChild(KongConfig_HiddenAlphaGroup)
-    KongConfig_DefaultsGroup:AddChild(KongConfig_ShownAlphaGroup)
-    KongConfig_DefaultsGroup:AddChild(KongConfig_FadeInGroup)
-    KongConfig_DefaultsGroup:AddChild(KongConfig_FadeOutGroup)
-    KongConfig_DefaultsGroup:AddChild(KongConfig_FadeOutDelayGroup)
-end
-
-function KongConfig_CreateMouseoverGroupComponents()
-
-    KongConfig_MouseoverGroupsGroup = AceGUI:Create("CollapsibleGroup")
-    KongConfig_MouseoverGroupsGroup:SetLayout("Flow")
-    KongConfig_MouseoverGroupsGroup:SetFullWidth(true)
-    KongConfig_MouseoverGroupsGroup:SetTitle("Mouseover Grouping")
-    KongConfig_MouseoverGroupsGroup:SetCollapsed(true)
-    
-    KongConfig_GroupsComboBox = AceGUI:Create("Dropdown")
-    KongConfig_GroupsComboBox:SetWidth(KONG_CONFIG_COLUMN_WIDTH)
-    KongConfig_GroupsComboBox:SetLabel("Mouseover Groups")
-    KongConfig_GroupsComboBox:SetMultiselect(true)
-    KongConfig_GroupsComboBox:SetCallback("OnValueChanged", KongConfig_GroupsComboBox_OnValueChanged)
-    KongConfig_GroupsComboBox:SetUserData(TITLE, "Mouseover Groups Selection")
-    KongConfig_GroupsComboBox:SetUserData(TOOLTIP, "Lists the available mouseover groups. When the cursor enters any member of a mouseover group, all members of that group are shown. Groups that the selected frame(s) are part of are checked.")
-    KongConfig_GroupsComboBox:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-    KongConfig_GroupsComboBox:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-    KongConfig_GroupsComboBox.pullout.frame:Hide()
-    
-    KongConfig_NewGroupEditBox = AceGUI:Create("EditBox")
-    KongConfig_NewGroupEditBox:SetWidth(KONG_CONFIG_COLUMN_WIDTH)
-    KongConfig_NewGroupEditBox:SetLabel("New Group:")
-    KongConfig_NewGroupEditBox:SetCallback("OnEnterPressed", KongConfig_NewGroupEditBox_OnEnterPressed)
-    KongConfig_NewGroupEditBox:SetUserData(TITLE, "New Group Field")
-    KongConfig_NewGroupEditBox:SetUserData(TOOLTIP, "Adds the selected frame(s) to a new group with a given name.")
-    KongConfig_NewGroupEditBox:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-    KongConfig_NewGroupEditBox:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-    
-    KongConfig_MouseoverGroupsGroup:AddChild(KongConfig_GroupsComboBox)
-    KongConfig_MouseoverGroupsGroup:AddChild(KongConfig_NewGroupEditBox)
-end
-
-function KongConfig_CreateAdvancedComponents()
-
-    KongConfig_AdvancedGroup = AceGUI:Create("CollapsibleGroup")
-    KongConfig_AdvancedGroup:SetLayout("Flow")
-    KongConfig_AdvancedGroup:SetFullWidth(true)
-    KongConfig_AdvancedGroup:SetTitle("Advanced")
-    KongConfig_AdvancedGroup:SetCollapsed(true)
-    
-    KongConfig_PersistAsDropDown = AceGUI:Create("Dropdown")
-    KongConfig_PersistAsDropDown:SetFullWidth(true)
-    KongConfig_PersistAsDropDown:SetLabel("Save As")
-    KongConfig_PersistAsDropDown:SetCallback("OnValueChanged", KongConfig_PersistAsComboBox_OnValueChanged)
-    KongConfig_PersistAsDropDown:SetUserData(TITLE, "Save As Selection")
-    KongConfig_PersistAsDropDown:SetUserData(TOOLTIP, "The \"name\" with which Kong saves settings associated with the selected widget. Kong will use this name to find the widget again at the next login or /reload, so try to pick something that will be there every session.")
-    KongConfig_PersistAsDropDown:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-    KongConfig_PersistAsDropDown:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-    KongConfig_PersistAsDropDown:SetList({""})
-    KongConfig_PersistAsDropDown.button:HookScript("OnClick", KongConfig_PersistAsDropDown_OnClick);
-    KongConfig_PersistAsDropDown.pullout.frame:Hide()
-    
-    KongConfig_AdvancedGroup:AddChild(KongConfig_PersistAsDropDown)
-end
-
-function KongConfig_CreateTriggerPanel(Trigger, isMouseover)
-
-    local ConditionEditor = AceGUI:Create("ConditionEditor")
-    ConditionEditor:SetFullWidth(true)
-    ConditionEditor:SetEnabled(not isMouseover)
-    ConditionEditor:AddCondition(Trigger.Condition)
-    
-    local Triggers = {Trigger}
-    
-    local Group = AceGUI:Create("CollapsibleGroup")
-    Group:SetFullWidth(true)
-    Group:SetLayout("Flow")
-    if isMouseover then
-        Group:SetTitle("[Frame has Mouse Focus]")
-    else
-        Group:SetTitle(ConditionEditor)
+    if api.Registered(region) then
+        local entry = UI.listSnapshot and UI.listSnapshot.live[region]
+        if not entry or not UI.EntryCurrent(entry) then
+            UI.RefreshList()
+            entry = UI.listSnapshot.live[region]
+        end
+        if entry then UI.Select(entry) end
+        return entry, "Already managed"
     end
-    Group:SetCollapsed(true)
-    Group:SetUserData("Triggers", Triggers)
-    Group:SetUserData("ConditionEditor", ConditionEditor)
-    
-    if isMouseover then
-    
-        local MouseoverText = AceGUI:Create("Label")
-        MouseoverText:SetText("Mouseover fading is always\nenabled for registered frames.")
-        MouseoverText:SetWidth(KONG_CONFIG_COLUMN_WIDTH)
-        Group:SetUserData("MouseoverText", MouseoverText)
-        
-        Group:AddChild(MouseoverText)
-    else
-    
-        local SyncButton = AceGUI:Create("Button")
-        SyncButton:SetText("|TInterface/Buttons/UI-CheckBox-Check:0|t Sync")
-        SyncButton:SetWidth(KONG_CONFIG_COLUMN_WIDTH/2)
-        SyncButton:SetHeight(20)
-        SyncButton:SetUserData(TITLE, "Synchronize Condition")
-        SyncButton:SetUserData(TOOLTIP, 
-            "Applies this condition to any selected frames that do not already have it")
-        SyncButton:SetCallback("OnClick", KongConfig_SyncButton_OnClick)
-        SyncButton:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-        SyncButton:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-        SyncButton.frame:SetMotionScriptsWhileDisabled(true)
-        Group:SetUserData("SyncButton", SyncButton)
-        
-        local DeleteButton = AceGUI:Create("Button")
-        DeleteButton:SetText("|TInterface/Buttons/UI-GroupLoot-Pass-Up:0|tDelete")
-        DeleteButton:SetWidth(KONG_CONFIG_COLUMN_WIDTH/2)
-        DeleteButton:SetHeight(20)
-        DeleteButton:SetUserData(TITLE, "Delete Condition")
-        DeleteButton:SetUserData(TOOLTIP, "Removes this condition from the selected frame(s)")
-        DeleteButton:SetCallback("OnClick", KongConfig_DeleteButton_OnClick)
-        DeleteButton:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-        DeleteButton:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-        Group:SetUserData("DeleteButton", DeleteButton)
-    
-        Group:AddChild(SyncButton)
-        Group:AddChild(DeleteButton)
+    local pending = UI.pendingByRegion[region]
+    if pending then
+        UI.Select(pending)
+        return pending, "Already pending"
     end
-    
-    -- Alpha
-    local AlphaCheckBox, AlphaSlider, AlphaGroup =
-        KongConfig_CreateTriggerSliderGroup(SHOWN_ALPHA, Triggers, "alphaIn",
-        "The transparency of the selected frame(s) while the given condition is met")
-    AlphaSlider:SetIsPercent(true)
-    AlphaSlider:SetSliderValues(0, 1, .01)
-    Group:SetUserData("AlphaCheckBox", AlphaCheckBox)
-    Group:SetUserData("AlphaSlider", AlphaSlider)
-      
-    -- Fade In
-    local FadeInCheckBox, FadeInSlider, FadeInGroup =
-        KongConfig_CreateTriggerSliderGroup(FADE_IN_TIME, Triggers, "secondsIn",
-        "The duration over which to fade in the selected frame(s) when the given condition is met")
-    FadeInSlider:SetSliderValues(0, 10, .1)
-    Group:SetUserData("FadeInCheckBox", FadeInCheckBox)
-    Group:SetUserData("FadeInSlider", FadeInSlider)
-
-    -- Fade Out
-    local FadeOutCheckBox, FadeOutSlider, FadeOutGroup =
-        KongConfig_CreateTriggerSliderGroup(FADE_OUT_TIME, Triggers, "secondsOut",
-        "The duration over which to fade out the selected frame(s) when the given condition is no longer met")
-    FadeOutSlider:SetSliderValues(0, 10, .1)
-    Group:SetUserData("FadeOutCheckBox", FadeOutCheckBox)
-    Group:SetUserData("FadeOutSlider", FadeOutSlider)
-    
-	-- Fade Out Delay
-    local FadeOutDelayCheckBox, FadeOutDelaySlider, FadeOutDelayGroup =
-        KongConfig_CreateTriggerSliderGroup(FADE_OUT_DELAY, Triggers, "secondsTillOut",
-        "The duration until which the selected frame(s) starts to fade out when the given condition is no longer met")
-    FadeOutDelaySlider:SetSliderValues(0, 60, 1)
-    Group:SetUserData("FadeOutDelayCheckBox", FadeOutDelayCheckBox)
-    Group:SetUserData("FadeOutDelaySlider", FadeOutDelaySlider)
-	
-    Group:AddChild(AlphaGroup)
-    Group:AddChild(FadeInGroup)
-    Group:AddChild(FadeOutGroup)
-    Group:AddChild(FadeOutDelayGroup)
-	
-    return Group
-end
-
-function KongConfig_CreateTriggerSliderGroup(text, triggers, field, tooltip)
-
-    local checkbox = AceGUI:Create("CheckBox")
-    checkbox:SetLabel(text)
-    checkbox:SetHeight(0)
-    checkbox:SetUserData(TRIGGERS, triggers)
-    checkbox:SetUserData(FIELD, field)
-    checkbox:SetUserData(TITLE, text)
-    checkbox:SetUserData(TOOLTIP, tooltip)
-    checkbox:SetCallback("OnValueChanged", KongConfig_SliderCheckBox_OnValueChanged)
-    checkbox:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-    checkbox:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-    checkbox.ToggleChecked = KongConfig_ToggleChecked
-   
-    local slider = AceGUI:Create("Slider")
-    slider:SetLabel("")
-    slider:SetUserData(TRIGGERS, triggers)
-    slider:SetUserData(FIELD, field)
-    slider:SetUserData(TITLE, text)
-    slider:SetUserData(TOOLTIP, tooltip)
-    slider:SetCallback("OnMouseUp", KongConfig_TriggerSlider_OnMouseUp)
-    slider:SetCallback("OnEnter", KongConfig_UpdateTooltip)
-    slider:SetCallback("OnLeave", KongConfig_UpdateTooltip)
-    slider.slider:SetHitRectInsets(0,0,0,0)
-
-    local group = AceGUI:Create("SimpleGroup")
-    group:SetWidth(KONG_CONFIG_COLUMN_WIDTH)
-    group:SetLayout("Flow")
-    group:AddChild(checkbox)
-    group:AddChild(slider)
-    
-    checkbox:SetUserData(OWNER, group.frame)
-    slider:SetUserData(OWNER, group.frame)
-    
-    return checkbox, slider, group
-end
-
-function KongConfig_CoverButton_OnMouseWheel(self, dir)
-
-    if (dir == 1) then
-        KongConfig_SendToBack(self)
+    for _, saved in ipairs(api.SavedFrames() or {}) do
+        if type(saved) == "table" and api.ResolvePath(saved.index) == region then
+            UI.RefreshList()
+            local entry = UI.listSnapshot.saved[saved]
+            if entry then UI.Select(entry) end
+            return entry, "Already saved"
+        end
+    end
+    if selectOnly then
+        UI.Status("This frame changed. Search again.")
+        return nil, UI.message
+    end
+    local path
+    if explicitPath then
+        if not UI.Picker.CanInspect(region, true) then
+            local message = "Cannot safely inspect this frame"
+            UI.Status(message)
+            return nil, message
+        end
+        local valid, canonical = api.CheckPath(explicitPath, region)
+        if not valid then
+            UI.Status(canonical)
+            return nil, canonical
+        end
+        path = canonical
     else
-        local lowestFrame
-        for child, frame in pairs(KongConfig_Frames) do
-            if CoverButtonIsMouseOver(frame) and frame:IsShown() then
-                if (not lowestFrame) or frame:GetFrameLevel() < lowestFrame:GetFrameLevel() then
-                    lowestFrame = frame
-                end
+        local ok, found = pcall(UI.Picker.Path, region)
+        if ok then path = found end
+    end
+    local entry = StageAddition(region, path, preset, fromPicker)
+    UI.Select(entry, true)
+    return entry
+end
+
+function UI.Remove(entry, fromPicker)
+    if not entry or ((fromPicker or UI.window.fullLayout) and not entry.temporary) then return end
+    if entry.temporary and UI.pendingByRegion[entry.region] ~= entry then return end
+    UI.FlushEdits()
+    if UI.profileRecord ~= api.Profile() then
+        UI.Status("Profile changed; select the frame again")
+        return
+    end
+    local selected = UI.selected and EntryKey(UI.selected) == EntryKey(entry)
+    if entry.temporary then
+        UI.DropAddition(entry)
+        if fromPicker then UI.removedPicks[entry.region] = entry end
+        if selected then ClearDraft() end
+    else
+        local draft = UI.drafts[EntryKey(entry)]
+        if not UI.EntryCurrent(entry) or (draft and not UI.EntryCurrent(draft.entry)) then
+            UI.Status(api.StaleEdit)
+            UI.RefreshList()
+            return
+        end
+        UI.removals[EntryKey(entry)] = {entry = entry}
+    end
+    UI.issues[EntryKey(entry)] = nil
+    UI.RefreshList()
+    if selected then UI.RenderPanel(true) end
+    UI.UpdateActions()
+    UI.Status(entry.temporary and "Pending frame removed" or "Pending removal - Apply to remove, Revert to keep")
+end
+
+function UI.RefreshList()
+    local window = UI.window
+    if not window or not window.search then return end
+    local savedFrames = api.SavedFrames()
+    local entries, live, saved = {}, {}, {}
+    local liveCount = 0
+    for region, frameKey in api.FramePaths do
+        local entry = FrameEntry(region, nil, frameKey, UI.PathLabel(frameKey))
+        entries[#entries + 1], live[region] = entry, entry
+        liveCount = liveCount + 1
+    end
+    for slot, record in ipairs(savedFrames or {}) do
+        saved[slot] = record
+        if type(record) == "table" and not api.FrameForRecord(record) then
+            local label = type(record.index) == "string" and UI.PathLabel(record.index) or "Saved entry " .. slot
+            local entry = FrameEntry(nil, record, record.index, label)
+            entries[#entries + 1] = entry
+            saved[record] = entry
+        end
+    end
+    for _, entry in ipairs(UI.additions) do entries[#entries + 1] = entry end
+    table.sort(entries, function(a, b) return a.label:lower() < b.label:lower() end)
+    UI.entries = entries
+    UI.listSnapshot = {profile = api.ProfileKey(), live = live, count = liveCount, saved = saved, frames = savedFrames}
+    local choices = G.Choices()
+    if UI.groupView then
+        local found
+        for _, choice in ipairs(choices) do if choice.id == G.selected then found = true; break end end
+        if not found then G.selected = choices[1] and choices[1].id end
+        G.Bind()
+        if not G.selected then UI.groupView, UI.tab = nil, "Behavior" end
+    end
+    UI.Sidebar.Prepare(entries, choices)
+    UI.Sidebar.Filter(window.fullLayout and "" or window.search:GetText():lower())
+    local label = api.ProfileLabel()
+    UI.Window.UpdateProfile(window, label)
+    PaintDefaultTile()
+    UI.Picker.SyncSelection()
+end
+
+local function ListChanged()
+    local state, frames = UI.listSnapshot, api.SavedFrames()
+    if not state or state.profile ~= api.ProfileKey() or state.frames ~= frames then return true end
+    local liveCount = 0
+    for region, frameKey in api.FramePaths do
+        local entry = state.live[region]
+        if not entry or entry.index ~= frameKey or not api.CheckEdit(entry.key, entry.revision, region) then return true end
+        liveCount = liveCount + 1
+    end
+    if liveCount ~= state.count then return true end
+    local savedCount = 0
+    for slot, record in ipairs(frames or {}) do
+        if state.saved[slot] ~= record then return true end
+        savedCount = slot
+        if type(record) == "table" then
+            local entry = state.saved[record]
+            if api.FrameForRecord(record) then
+                if entry then return true end
+            elseif not entry or entry.index ~= record.index or entry.loadIssue ~= api.PendingIssue(record)
+                or entry.revision ~= api.EditRevision(entry.key) then
+                return true
             end
         end
-        if lowestFrame then
-            KongConfig_BringToFront(lowestFrame)
-        end
     end
-    
-    -- Make wow re-assign mouse focus
-    self:Hide()
-    self:Show()
+    return savedCount ~= #state.saved
 end
 
-function KongConfig_BringToFront(focus)
-    local level = focus:GetFrameLevel()
-    for child, frame in pairs(KongConfig_Frames) do
-        if frame:GetFrameLevel() > level then
-            frame:SetFrameLevel(frame:GetFrameLevel() - 1)
-        end
+function UI.FilterList()
+    if not UI.window or not UI.window.search then return end
+    if UI.SyncProfile() then
+        UI.RefreshList()
+        UI.RenderPanel(true)
+        UI.UpdateActions()
+        return
     end
-    focus:SetFrameLevel(KongConfig_NumFrames-1)
+    if ListChanged() then UI.RefreshList(); return end
+    UI.Sidebar.Filter(UI.window.fullLayout and "" or UI.window.search:GetText():lower())
 end
 
-function KongConfig_SendToBack(self) 
-    local level = self:GetFrameLevel()
-    for child, frame in pairs(KongConfig_Frames) do
-        if frame:GetFrameLevel() < level then
-            frame:SetFrameLevel(frame:GetFrameLevel() + 1)
-        end
-    end
-    self:SetFrameLevel(0)
-end
-
-function KongConfig_CoverButton_OnClick(self, button)
-
-    if button == "RightButton" then
-        for frame in pairs(KongConfig_SelectedFrames) do
-            KongConfig_SelectedFrames[frame] = nil
-            KongConfig_CoverButton_Update(frame)
-        end
-        
-        Dropdown:Close()
-        
-        Dropdown:SetMenuList({})
-        Dropdown:AddItem(BRING_TO_FRONT)
-        Dropdown:AddItem(SEND_TO_BACK)
-        
-        local parent = self.uiFrame:GetParent()
-        if parent and parent ~= UIParent and not IsFrameBlacklisted(parent) then
-            Dropdown:AddItem(CONFIGURE_PARENT)
-        end
-        if self.uiFrame:GetNumChildren() > 0 then
-            Dropdown:AddItem(CONFIGURE_CHILDREN)
-        end
-        Dropdown:AddItem(CANCEL)
-
-        Dropdown.obj = self
-        Dropdown:OpenAt(self)
+function UI.SetPickerActive(enabled)
+    local settings = S.Initialize()
+    if settings.version == 1 then settings.pickerEnabled = enabled == true end
+    if enabled then
+        UI.FlushEdits()
+        if UI.SyncProfile() then UI.ShowSelection(nil) end
+        UI.Picker.Start()
     else
-        KongConfig_BringToFront(self)
+        UI.Picker.Stop()
     end
-    
-    -- Recolor Kong config frames
-    if IsControlKeyDown() or IsShiftKeyDown() then
-        if KongConfig_SelectedFrames[self] then
-            KongConfig_SelectedFrames[self] = nil
+end
+
+function UI.ToggleCompact()
+    local window = UI.window
+    local compact = not window.fullLayout
+    UI.FlushEdits()
+    UI.FrameSearch.Close()
+    window.search:ClearFocus()
+    W.ClosePopups()
+    UI.Picker.CloseMenu()
+    UI.Sidebar.Cancel()
+    UI.Picker.SidebarHover()
+    UI.SuspendInspector()
+    UI.Sidebar.compactExpanded = nil
+    local saved = UI.Window.SetCompact(window, compact)
+    UI.RefreshList()
+    local same = saved.selection == UI.selected and saved.group == G.selected
+    if compact or not same then
+        if UI.selected and not UI.selected.defaults then UI.Sidebar.Reveal(UI.selected) end
+    else
+        window.frameList:SetVerticalScroll(saved.scroll)
+        UI.Layout.ClampScroll(window.frameList)
+    end
+    UI.RenderPanel(not same)
+    if not compact and same then
+        window.detail:SetVerticalScroll(saved.detailScroll)
+        UI.Layout.ClampScroll(window.detail)
+    end
+    UI.UpdateActions()
+end
+
+function UI.ShowSelection(entry)
+    if entry and entry.group then
+        ClearDraft()
+        UI.RefreshList()
+        UI.RenderPanel(true)
+        UI.UpdateActions()
+        return
+    end
+    if entry and (entry.defaults or entry.temporary or UI.drafts[EntryKey(entry)] or UI.removals[EntryKey(entry)]
+        or UI.CurrentRegion(entry) or UI.EntryCurrent(entry)) then
+        UI.Select(entry, true)
+    else
+        ClearDraft()
+        UI.RefreshList()
+        UI.RenderPanel(true)
+        UI.UpdateActions()
+    end
+end
+
+function UI.Revert()
+    UI.FrameSearch.Close()
+    UI.FlushEdits()
+    W.ClosePopups()
+    UI.SyncProfile()
+    UI.invalidInput = nil
+    local selected = UI.selected
+    if selected and selected.saved and not UI.EntryCurrent(selected) then
+        UI.RefreshList()
+        for _, item in ipairs(UI.entries) do
+            if item.key == selected.key then selected = item; break end
+        end
+    end
+    ClearPending()
+    UI.ShowSelection(selected and not selected.temporary and selected or nil)
+    UI.Status("Changes reverted", true)
+end
+
+function UI.PasteSettings(bundle, title, adapt, labels, optInGroups)
+    if not UI.draft then return end
+    local valid, errorMessage = UI.Templates.ValidateBundle(bundle)
+    if not valid then UI.Status(errorMessage); return end
+    UI.FlushEdits()
+    local destination = UI.draft
+    local available = M.Copy(bundle.scopes)
+    if not adapt and available.groups == nil and available.mouseover then available.groups = true end
+    if UI.groupView then
+        available.groups = nil
+        available.other = nil
+        labels = {mouseover = "Mouseover", fade = labels and labels.fade or "Visibility"}
+    elseif destination.record.followGroup and G.Active(destination) then
+        available.conditions, available.fade, available.mouseover = nil, nil, nil
+    end
+    W.Scope(title, available, function(scopes)
+        if destination ~= UI.draft then UI.Status("Frame changed; start this action again"); return end
+        local result, reason = UI.Templates.Paste(UI.draft, bundle, scopes)
+        if not result then UI.Status(reason); return end
+        local memberships = scopes.groups or scopes.groups == nil and scopes.mouseover
+        if memberships then result.groups = G.GroupKeys(result.groups) end
+        local note
+        if adapt then
+            local accepted
+            accepted, note = adapt(result, scopes)
+            if not accepted then UI.Status(note); return end
+        end
+        if memberships and not UI.groupView then
+            local ok, problem = G.ReconcileMemberships(destination, result)
+            if not ok then UI.Status(problem); return end
+            G.CheckForce(result)
+        end
+        R.Reset()
+        UI.draft = result
+        UI.MarkDirty()
+        UI.RenderPanel()
+        if note then UI.Status(note) end
+    end, labels, optInGroups)
+end
+
+local function ChangeProfile(command, name)
+    if command == "create" or command == "copy" then
+        local reason
+        name, reason = api.ValidateProfileName(name)
+        if not name then UI.Status(reason); return end
+    elseif command == "load" and name == api.ProfileKey() then
+        UI.Status("That profile is already active")
+        return
+    elseif command == "delete" then
+        api.ProfileCommand(command, name)
+        UI.RefreshList()
+        return
+    end
+
+    local expected = api.Profile()
+    local function Run()
+        if expected ~= api.Profile() then UI.Status("Profile changed - start again"); return end
+        UI.FrameSearch.Close()
+        UI.Picker.SidebarHover()
+        local source = api.ProfileKey()
+        R.DetachListeners()
+        UI.Sidebar.Cancel()
+        if command == "restore" then
+            local ok, reason = api.ResolveHeld(name.profile, name.path, name.saved, true)
+            if not ok then UI.RenderPanel(); UI.Status(reason); return end
+        elseif command == "reset" then
+            local ok, reason = api.ResetProfile(name)
+            if not ok then UI.RenderPanel(); UI.Status(reason); return end
         else
-            KongConfig_SelectedFrames[self] = self
-        end
-        KongConfig_CoverButton_Update(self)
-    else
-        for frame in pairs(KongConfig_SelectedFrames) do
-            KongConfig_SelectedFrames[frame] = nil
-            KongConfig_CoverButton_Update(frame)
-        end
-        KongConfig_SelectedFrames[self] = self
-        KongConfig_CoverButton_Update(self)
-    end
-
-    KongConfig_UpdateComponents() 
-    KongConfig_AutoExpandAndCollapse()
-    
-    if nil == next(KongConfig_SelectedFrames) then
-        KongConfig:SetStatusText("Select a widget to configure.")
-    else
-        for child, frame in pairs(KongConfig_Frames) do
-            if CoverButtonIsMouseOver(frame) and frame ~= self then
-                KongConfig:SetStatusText("Use mouse wheel to uncover frames.")
+            api.ProfileCommand(command, name)
+            if api.ProfileKey() == source then
+                UI.RenderPanel()
+                UI.Status("The profile could not be changed")
                 return
             end
         end
-        if nil == next(KongConfig_SelectedFrames, next(KongConfig_SelectedFrames)) then
-            KongConfig:SetStatusText("Shift-click to select multiple frames.")
-        else
-            KongConfig:SetStatusText("")
-        end
+        ClearDraft()
+        ClearPending()
+        UI.groupView, G.selected = nil, nil
+        UI.profileRecord = api.Profile()
+        UI.FrameDiscovery.Reset()
+        UI.Picker.Refresh(true)
+        UI.RefreshList()
+        UI.RenderPanel(true)
+        UI.UpdateActions()
+        UI.Status(command == "reset" and "Profile reset" or "Profile loaded")
+        api.PreviewAll()
     end
+    UI.FlushEdits()
+    if UI.HasPending() then W.Message("Change profile", "Discard unsaved changes?", Run) else Run() end
 end
 
--- GUI Update --------------------------------------------------------------------------------------
-function KongConfig_AutoExpandAndCollapse()
-
-    KongConfig_ConditionsCategoryGroup:SetCollapsed(KongConfig_FadeCheckBox:GetValue() == false)
-
-    local hasAdvancedSettings = false
-    for _, SelectedFrame in pairs(KongConfig_SelectedFrames) do
-        if Kong_Frames[SelectedFrame.uiFrame] then
-            if type(Kong_Frames[SelectedFrame.uiFrame].index) == "table" then 
-                hasAdvancedSettings = true
-            end
-        end
+local function ReviewSettings(profile, x)
+    local list, present = api.ImportDetails(profile), {}
+    for _, frame in ipairs(profile.Frames) do
+        local path = type(frame) == "table" and api.PathKey(frame.index)
+        if path then present[path] = true end
     end
-    if hasAdvancedSettings then
-        KongConfig_AdvancedGroup:SetCollapsed(false)
+    for path, saved in pairs(x.held or {}) do
+        list[#list + 1] = {profile = profile, label = path, path = path, saved = saved,
+            category = present[path] and "Changed" or "Removed", active = present[path]}
     end
-end
-
-local SelectedBackdrop = CopyTable(COVER_BUTTON_BACKDROP)
-function KongConfig_CoverButton_Update(button)
-    
-    if KongConfig_SelectedFrames[button] then
-        button:SetBackdrop(SelectedBackdrop)
-        button:SetBackdropColor(unpack(COLOR_SELECTED))
-        button:SetBackdropBorderColor(unpack(COLOR_BORDER_SELECTED))
-        button:LockHighlight()
-        _G[button:GetName().."Title"]:SetTextColor(1, 1, 0, 1)
-    else
-        button:SetBackdrop(COVER_BUTTON_BACKDROP)
-        if Kong_Frames[button.uiFrame] then 
-            button:SetBackdropColor(unpack(COLOR_REGISTERED))
-        else
-            button:SetBackdropColor(unpack(COLOR_UNREGISTERED))
-        end
-        button:SetBackdropBorderColor(unpack(COLOR_BORDER_DESELECTED))
-        button:GetHighlightTexture():SetVertexColor(1, 1, 1, 1)
-        button:UnlockHighlight()
-        _G[button:GetName().."Title"]:SetTextColor(1, 1, 1, 1)
+    for name in pairs(x.missingAreas or {}) do
+        list[#list + 1] = {label = tostring(name), category = "Group areas"}
     end
-end
-
-local SELECTION_BLINK_PERIOD = 1;
-local updateTimer = 0;
-function KongConfig_OnUpdate(self, elapsed)
-    
-    updateTimer = updateTimer - elapsed;
-    if updateTimer <= 0 then
-        updateTimer = SELECTION_BLINK_PERIOD;
+    for name in pairs(x.missingGroups or {}) do
+        list[#list + 1] = {label = tostring(name), category = "Group members"}
     end
-    
-    local numSelected = 0;
-    SelectedBackdrop.edgeSize = 1 + math.abs(4*(updateTimer/SELECTION_BLINK_PERIOD)-2)
-    for Frame in pairs(KongConfig_SelectedFrames) do
-        KongConfig_CoverButton_Update(Frame)
-        Frame:GetHighlightTexture():SetVertexColor(1, 1, 1, math.abs(2*(updateTimer/SELECTION_BLINK_PERIOD)-1))
-        numSelected = numSelected + 1
+    for _, frame in ipairs(x.rejected or {}) do
+        local problem = api.RecordProblem(frame)
+        list[#list + 1] = {label = tostring(type(frame) == "table" and frame.index or "Invalid frame"), category = "Invalid",
+            detail = problem, help = problem}
     end
-    
-    local showTip = false
-    local Focus
-	if ( GetMouseFocus ~= nil ) then
-		Focus = GetMouseFocus()
-	else
-        local foci = GetMouseFoci and GetMouseFoci()
-        Focus = foci and foci[1]
-	end
-    local numUnderCursor = 0
-    for child, Frame in pairs(KongConfig_Frames) do 
-        showTip = showTip or (Frame == Focus)
-        if CoverButtonIsMouseOver(Frame) then
-            numUnderCursor = numUnderCursor + 1
-        end
+    for _, item in ipairs(x.invalidEntries or {}) do
+        list[#list + 1] = {label = tostring(item.path), category = "Invalid", detail = item.reason, help = item.reason}
     end
-    local unselectedUnderCursor = not KongConfig_SelectedFrames[Focus]
-
-    if showTip then
-        GameTooltip:SetOwner(KongConfig.frame, "ANCHOR_CURSOR")
-        if (numUnderCursor > 0) and numSelected == 0 then
-            GameTooltip:AddLine("Click to configure.")
-        elseif (numUnderCursor > 0) and unselectedUnderCursor then
-            GameTooltip:AddLine("Shift-click to select multiple widgets.")
-        elseif numUnderCursor > 1 then
-            GameTooltip:AddLine("Use the mouse wheel to uncover widgets.")
-        end
-    elseif GameTooltip:IsOwned(KongConfig.frame) then
-        GameTooltip:Hide()
-    end
-    
-    if KongConfig_PersistAsCoroutine
-    and coroutine.status(KongConfig_PersistAsCoroutine) == "suspended" then
-        local status, err = coroutine.resume(KongConfig_PersistAsCoroutine)
-        if not status then
-            error(err)
-        end
-    end
-end
-
-local MAX_DEPTH = 4
-function KongConfig_RecursiveFrameSearch(Frame, tbl, depth, path, numParents)
-       
-    for name, value in pairs(tbl) do
-        if (type(name) == "string") or (type(name) == "number") or (type(name) == "boolean") then
-            if (type(value) == "table") and (value ~= tbl) then
-                table.insert(path, name)
-                if Frame == value then
-                    if (string.sub(path[1], 1, 4) ~= "Kong") and (string.sub(path[1], 1, 6) ~= "AceGUI") then
-                        local code = "";
-                        for i = 1,#path do
-                            if type(path[i]) == "string" then
-                                code = code .. "[\"" .. path[i] .. "\"]"
-                            else
-                                code = code .. "[" .. tostring(path[i]) .. "]"
-                            end
-                        end
-                        code = code..string.rep(":GetParent()", numParents)
-                        KongConfig_PersistAsDropDown:AddItem(code, Simplify(code))
-                    end
-                elseif depth <= MAX_DEPTH then
-                    KongConfig_RecursiveFrameSearch(Frame, value, depth+1, path, numParents)
-                end
-                table.remove(path)
-            end
-        end
-    end
-end
-
-function KongConfig_PersistableFramePathSearch(frame, numParents)
-    KongConfig_RecursiveFrameSearch(frame, _G, 1, {}, numParents)
-    
-    KongConfig_UpdatePersistAsPullout(KongConfig_PersistAsDropDown.pullout);
-    coroutine.yield()
-    for _, child in pairs({frame:GetChildren()}) do
-       KongConfig_PersistableFramePathSearch(child, numParents+1)
-    end
-end
-
-function KongConfig_UpdatePersistAsPullout(pullout)
-    local items = pullout.items
-    local frame = pullout.frame
-    local itemFrame = pullout.itemFrame
-    
-    local height = 8
-    for i, item in pairs(items) do
-        if i == 1 then
-            item:SetPoint("TOP", itemFrame, "TOP", 0, -2)
-        else
-            item:SetPoint("TOP", items[i-1].frame, "BOTTOM", 0, 1)
-        end
-        
-        item:Show()
-        
-        if item:GetText() == KongConfig_PersistAsDropDown.text:GetText() then
-            item.check:Show();
-        end
-        
-        height = height + 16
-    end
-    itemFrame:SetHeight(height)
-end
-
-function KongConfig_UpdateComponents()
-
-    KongConfig_FadeCheckBox:SetUserData(true, nil)
-    KongConfig_FadeCheckBox:SetUserData(false, nil)
-    
-    KongConfig_HiddenAlphaCheckBox:SetUserData(true, nil)
-    KongConfig_HiddenAlphaCheckBox:SetUserData(false, nil)
-    KongConfig_ShownAlphaCheckBox:SetUserData(true, nil)
-    KongConfig_ShownAlphaCheckBox:SetUserData(false, nil)
-    KongConfig_FadeInCheckBox:SetUserData(true, nil)
-    KongConfig_FadeInCheckBox:SetUserData(false, nil)
-    KongConfig_FadeOutCheckBox:SetUserData(true, nil)
-    KongConfig_FadeOutCheckBox:SetUserData(false, nil)
-	KongConfig_FadeOutDelayCheckBox:SetUserData(true, nil)
-	KongConfig_FadeOutDelayCheckBox:SetUserData(false, nil)
-    
-    
-    
-    local Defaults = KongConfig_DefaultsGroup:GetUserData(TRIGGERS)
-    table.wipe(Defaults)
-    
-    for _, SelectedFrame in pairs(KongConfig_SelectedFrames) do
-        
-        if Kong_Frames[SelectedFrame.uiFrame] then
-            
-            KongConfig_FadeCheckBox:SetUserData(true, true)
-            
-            local TriggerDefaults = Kong_Frames[SelectedFrame.uiFrame].TriggerDefaults
-            KongConfig_HiddenAlphaCheckBox:SetUserData(nil ~= rawget(TriggerDefaults, "alphaOut"), true)
-            KongConfig_ShownAlphaCheckBox:SetUserData(nil ~= rawget(TriggerDefaults, "alphaIn"), true)
-            KongConfig_FadeInCheckBox:SetUserData(nil ~= rawget(TriggerDefaults, "secondsIn"), true)
-            KongConfig_FadeOutCheckBox:SetUserData(nil ~= rawget(TriggerDefaults, "secondsOut"), true)
-			KongConfig_FadeOutDelayCheckBox:SetUserData(nil ~= rawget(TriggerDefaults, "secondsTillOut"), true)
-            tinsert(Defaults, TriggerDefaults)
-              
-        else
-           KongConfig_FadeCheckBox:SetUserData(false, true)
-        end
-    end
-    
-    KongConfig_SetCheckBox(KongConfig_FadeCheckBox)
-    
-    KongConfig_SetCheckBox(KongConfig_HiddenAlphaCheckBox)
-    KongConfig_SetCheckBox(KongConfig_ShownAlphaCheckBox)
-    KongConfig_SetCheckBox(KongConfig_FadeInCheckBox)
-    KongConfig_SetCheckBox(KongConfig_FadeOutCheckBox)
-    KongConfig_SetCheckBox(KongConfig_FadeOutDelayCheckBox)
-    
-    
-    local fade = KongConfig_FadeCheckBox:GetValue()
-    
-    KongConfig_FadeCheckBox:SetDisabled(nil == next(KongConfig_SelectedFrames))
-
-    KongConfig_HiddenAlphaCheckBox:SetDisabled(not fade)
-    KongConfig_HiddenAlphaSlider:SetDisabled(not (fade and KongConfig_HiddenAlphaCheckBox:GetValue()))
-    KongConfig_ShownAlphaCheckBox:SetDisabled(not fade)
-    KongConfig_ShownAlphaSlider:SetDisabled(not (fade and KongConfig_ShownAlphaCheckBox:GetValue()))
-    KongConfig_FadeInCheckBox:SetDisabled(not fade)
-    KongConfig_FadeInSlider:SetDisabled(not (fade and KongConfig_FadeInCheckBox:GetValue()))
-    KongConfig_FadeOutCheckBox:SetDisabled(not fade)
-    KongConfig_FadeOutSlider:SetDisabled(not (fade and KongConfig_FadeOutCheckBox:GetValue()))
-	KongConfig_FadeOutDelayCheckBox:SetDisabled(not fade)
-	KongConfig_FadeOutDelaySlider:SetDisabled(not (fade and KongConfig_FadeOutDelayCheckBox:GetValue()))
-    
-    KongConfig_AddConditionButton:SetDisabled(not fade)
-    
-    KongConfig_GroupsComboBox:SetDisabled(not fade)
-    KongConfig_NewGroupEditBox:SetDisabled(not fade)
-    
-    local selectedFrame = next(KongConfig_SelectedFrames)
-    KongConfig_PersistAsDropDown:SetDisabled(not (fade and selectedFrame and not next(KongConfig_SelectedFrames, selectedFrame)))
-    
-    -- Slider display
-    KongConfig_UpdateTriggerSlider(KongConfig_HiddenAlphaSlider)
-    KongConfig_UpdateTriggerSlider(KongConfig_ShownAlphaSlider)
-    KongConfig_UpdateTriggerSlider(KongConfig_FadeInSlider)
-    KongConfig_UpdateTriggerSlider(KongConfig_FadeOutSlider)
-	KongConfig_UpdateTriggerSlider(KongConfig_FadeOutDelaySlider)
-    
-    -- Hidden and Shown alpha are constrained by one another
-    if KongConfig_FadeCheckBox:GetValue() then
-        KongConfig_ShownAlphaSlider:SetSliderValues(floor(KongConfig_HiddenAlphaSlider:GetValue()*100+.5)/100, 1, .01)
-        KongConfig_HiddenAlphaSlider:SetSliderValues(0, floor(KongConfig_ShownAlphaSlider:GetValue()*100+.5)/100, .01)
-    end
-    
-    KongConfig_UpdateConditions()
-    
-    KongConfig_UpdateGroups()
-    
-    KongConfig_UpdateAdvanced()
-end
-
-function KongConfig_UpdateConditions()
-    
-    -- Check for new conditions in each selected frame
-    for Frame in pairs(KongConfig_SelectedFrames) do
-        -- If registered
-        if Kong_Frames[Frame.uiFrame] then
-            -- For each trigger in the frame
-            for _, FrameTrigger in ipairs(Kong_Frames[Frame.uiFrame]) do
-                local found = false
-                -- Check the trigger against each panel in the GUI
-                for i, TriggerPanel in ipairs(KongConfig_ConditionsGroup.children) do
-                    local GUITrigger = TriggerPanel:GetUserData("Triggers")[1]
-                    -- If the triggers have the same structure
-                    if GUITrigger.Condition:Equals(FrameTrigger.Condition) then
-                        local duplicate = false
-                        -- Check if the trigger is already being configured by the panel
-                        for _, GUITrigger in ipairs(TriggerPanel:GetUserData("Triggers")) do
-                            if FrameTrigger == GUITrigger then
-                                found = true
-                                break
-                            elseif FrameTrigger.Frame == GUITrigger.Frame then
-                                -- Each panel should only have one trigger for any single frame
-                                duplicate = true
-                            end
-                        end
-                        -- Otherwise
-                        if (not found) and (not duplicate) then
-                            tinsert(TriggerPanel:GetUserData("Triggers"), FrameTrigger)
-                            TriggerPanel:GetUserData("ConditionEditor"):AddCondition(
-                                FrameTrigger.Condition)
-                            found = true
-                            break
-                        end
-                    end
-                end
-                -- Add a panel for the trigger if one doesn't exist
-                if not found then
-                    KongConfig_ConditionsGroup:AddChild(KongConfig_CreateTriggerPanel(
-                        FrameTrigger, FrameTrigger == Kong_Frames[Frame.uiFrame].Mouseover))
-                end
-            end
-        end
-    end
-    
-    -- Remove old or duplicate panels, disable panels that aren't used by all selected frames
-    for i=#KongConfig_ConditionsGroup.children,1,-1 do
-        local Panel = KongConfig_ConditionsGroup.children[i]
-        local PanelTriggers = Panel:GetUserData("Triggers")
-        
-        -- For each trigger that was being configured in the panel
-        for j=#PanelTriggers,1,-1 do
-            local found = false
-            local PanelTrigger = PanelTriggers[j]
-            
-            -- For each selected frame
-            for Frame in pairs(KongConfig_SelectedFrames) do
-                
-                -- If registered
-                if Kong_Frames[Frame.uiFrame] then
-                
-                    -- Does the trigger belong to this frame?
-                    for _, FrameTrigger in ipairs(Kong_Frames[Frame.uiFrame]) do
-                        if PanelTrigger == FrameTrigger then
-                            found = true
-                            break
-                        end
-                    end
-                end
-                if found then
-                    break
-                end
-            end
-            -- Remove the trigger if its frame was deselected or unregistered
-            if not found then
-                Panel:GetUserData("ConditionEditor"):RemoveCondition(PanelTrigger.Condition)
-                tremove(PanelTriggers, j)
-            end
-        end
-        
-        -- Remove the panel if all its triggers were removed
-        if #PanelTriggers == 0 then
-            AceGUI:Release(tremove(KongConfig_ConditionsGroup.children, i))
-            KongConfig_ScrollFrame:DoLayout()
-        else
-            -- Update panels state
-            local AlphaCheckBox = Panel:GetUserData("AlphaCheckBox")
-            local FadeInCheckBox = Panel:GetUserData("FadeInCheckBox")
-            local FadeOutCheckBox = Panel:GetUserData("FadeOutCheckBox")
-			local FadeOutDelayCheckBox = Panel:GetUserData("FadeOutDelayCheckBox")
-            
-            AlphaCheckBox:SetUserData(true, nil)
-            AlphaCheckBox:SetUserData(false, nil)
-            FadeInCheckBox:SetUserData(true, nil)
-            FadeInCheckBox:SetUserData(false, nil)
-            FadeOutCheckBox:SetUserData(true, nil)
-            FadeOutCheckBox:SetUserData(false, nil)
-			FadeOutDelayCheckBox:SetUserData(true, nil)
-			FadeOutDelayCheckBox:SetUserData(false, nil)
-            
-            local foundInAllFrames = true
-			for Frame in pairs(KongConfig_SelectedFrames) do
-                local found = false	
-                if Kong_Frames[Frame.uiFrame] then
-                
-                    -- Check if there's a trigger being configured for this frame
-                    for _, PanelTrigger in ipairs(PanelTriggers) do
-                        if PanelTrigger.Frame == Frame.uiFrame then
-                            found = true
-                            AlphaCheckBox:SetUserData(nil ~= rawget(PanelTrigger, "alphaIn"), true)
-                            FadeInCheckBox:SetUserData(nil ~= rawget(PanelTrigger, "secondsIn"), true)
-                            FadeOutCheckBox:SetUserData(nil ~= rawget(PanelTrigger, "secondsOut"), true)
-							FadeOutDelayCheckBox:SetUserData(nil ~= rawget(PanelTrigger, "secondsTillOut"), true)
-                            break
-                        end
-                    end
-                end
-                foundInAllFrames = foundInAllFrames and found
-            end
-            
-            local MouseoverText = Panel:GetUserData("MouseoverText")
-            if MouseoverText then
-                if foundInAllFrames then 
-                    Panel:SetTitle("Frame has Mouse Focus")
-                    MouseoverText.label:SetTextColor(1,1,1);
-                else
-                    Panel:SetTitle("|cFF888888Frame has Mouse Focus")
-                    MouseoverText.label:SetTextColor(.5,.5,.5);
-                end
-            else
-                Panel:GetUserData("ConditionEditor"):SetEnabled(foundInAllFrames)
-            
-                local SyncButton = Panel:GetUserData("SyncButton")
-                local fade = KongConfig_FadeCheckBox:GetValue()
-                SyncButton:SetDisabled((not fade) or foundInAllFrames)
-            end
-            
-            AlphaCheckBox:SetDisabled(not foundInAllFrames)
-            KongConfig_SetCheckBox(AlphaCheckBox)
-            
-            FadeInCheckBox:SetDisabled(not foundInAllFrames)
-            KongConfig_SetCheckBox(FadeInCheckBox)
-            
-            FadeOutCheckBox:SetDisabled(not foundInAllFrames)
-            KongConfig_SetCheckBox(FadeOutCheckBox)
-            
-			FadeOutDelayCheckBox:SetDisabled(not foundInAllFrames)
-			KongConfig_SetCheckBox(FadeOutDelayCheckBox)
-			
-            local AlphaSlider = Panel:GetUserData("AlphaSlider")
-            AlphaSlider:SetDisabled(not (foundInAllFrames and AlphaCheckBox:GetValue()))
-            AlphaSlider:SetSliderValues(floor(KongConfig_HiddenAlphaSlider:GetValue()*100+.5)/100, 1, .01)
-            KongConfig_UpdateTriggerSlider(AlphaSlider)
-            
-            local FadeInSlider = Panel:GetUserData("FadeInSlider")
-            FadeInSlider:SetDisabled(not (foundInAllFrames and FadeInCheckBox:GetValue()))
-            KongConfig_UpdateTriggerSlider(FadeInSlider)
-            
-            local FadeOutSlider = Panel:GetUserData("FadeOutSlider")
-            FadeOutSlider:SetDisabled(not (foundInAllFrames and FadeOutCheckBox:GetValue()))
-            KongConfig_UpdateTriggerSlider(FadeOutSlider)
-			
-			local FadeOutDelaySlider = Panel:GetUserData("FadeOutDelaySlider")
-			FadeOutDelaySlider:SetDisabled(not (foundInAllFrames and FadeOutDelayCheckBox:GetValue()))
-			KongConfig_UpdateTriggerSlider(FadeOutDelaySlider)
-        end
-    end
-    
-    -- Fix for crazy empty group sizes
-    if #KongConfig_ConditionsGroup.children == 0 then
-        if KongConfig_ConditionsCategoryGroup.children[1] == KongConfig_ConditionsGroup then
-            tremove(KongConfig_ConditionsCategoryGroup.children, 1)
-            KongConfig_ConditionsGroup.frame:Hide()
-            KongConfig_ConditionsCategoryGroup:DoLayout()
-        end
-    elseif KongConfig_ConditionsCategoryGroup.children[1] ~= KongConfig_ConditionsGroup then
-        tinsert(KongConfig_ConditionsCategoryGroup.children, 1, KongConfig_ConditionsGroup)
-        KongConfig_ConditionsGroup.frame:Show()
-        KongConfig_ConditionsCategoryGroup:DoLayout()
-    end
-end
-
-function KongConfig_UpdateGroups()
-
-    if KongConfig_FadeCheckBox:GetValue() then
-        -- Populate the group pulldown
-        local groups = {}
-        for name in pairs(Kong_Settings.Groups) do 
-            groups[name] = name
-        end
-        KongConfig_GroupsComboBox:SetList(groups)
-        
-        -- Select items based on state
-        for i, widget in KongConfig_GroupsComboBox.pullout:IterateItems() do
-            if widget.type == "Dropdown-Item-Toggle" then
-            
-                widget:SetUserData(true, nil)
-                widget:SetUserData(false, nil)
-                
-                for _, SelectedFrame in pairs(KongConfig_SelectedFrames) do
-                    if Kong_Frames[SelectedFrame.uiFrame] then
-                        
-                        widget:SetUserData(nil ~= 
-                            Kong_Settings.Groups[widget:GetText()][Kong_Frames[SelectedFrame.uiFrame].index], true)
-                    end
-                end
-                
-                local set, clear = widget:GetUserData(true), widget:GetUserData(false)
-                if set and clear then
-                    widget.value = nil
-                    widget.check:Show()
-                    widget.check:SetDesaturated(true)
-                else
-                    KongConfig_GroupsComboBox:SetItemValue(widget:GetText(), set)
-                    widget.check:SetDesaturated(false)
-                end
-            end
-        end
-        
-        if KongConfig_GroupsComboBox.open then
-            KongConfig_GroupsComboBox.pullout:Open("TOPLEFT", KongConfig_GroupsComboBox.frame, "BOTTOMLEFT", 0, KongConfig_GroupsComboBox.label:IsShown() and -2 or 0)
-        end
-    else
-        KongConfig_GroupsComboBox:SetList({})
-        KongConfig_GroupsComboBox.pullout:Close()
-    end
-    
-    KongConfig_NewGroupEditBox.editbox:ClearFocus()
-    KongConfig_NewGroupEditBox:SetText("")
-end
-
-function KongConfig_UpdateAdvanced()
-    
-    local selectedFrame = next(KongConfig_SelectedFrames)
-    if selectedFrame then
-        if not next(KongConfig_SelectedFrames, selectedFrame) then
-        
-            KongConfig_PersistAsDropDown:SetText(_G[selectedFrame:GetName().."Title"]:GetText())
-        else
-            KongConfig_PersistAsDropDown:SetText("Too many widgets selected");
-            KongConfig_PersistAsDropDown.pullout:Close()
-        end
-    else
-        KongConfig_PersistAsDropDown:SetText("");
-        KongConfig_PersistAsDropDown.pullout:Close()
-    end
-
-    if not KongConfig_FadeCheckBox:GetValue() then
-        KongConfig_PersistAsDropDown.pullout:Close()
-    end
-end
-
-function KongConfig_SetCheckBox(checkbox)
-    
-    local set, clear = checkbox:GetUserData(true), checkbox:GetUserData(false)
-    if set and clear then
-        checkbox:SetTriState(true)
-        checkbox:SetValue(nil)
-    else
-        checkbox:SetTriState(false)
-        checkbox:SetValue(set == true)
-    end
-end
-
-function KongConfig_UpdateTriggerSlider(slider)
-
-    slider:SetValue((slider.min+slider.max)/2)
-    slider.editbox:SetText(SLIDER_VALUE_NA)
-
-    -- N/A if not all selected frames are registered
-    for _, SelectedFrame in pairs(KongConfig_SelectedFrames) do
-        if not Kong_Frames[SelectedFrame.uiFrame] then
-            slider:SetValue((slider.min+slider.max)/2)
-            slider.editbox:SetText(SLIDER_VALUE_NA)
+    W.Choose("Inactive profile settings", list, function(item)
+        if item.profile and item.profile ~= api.Profile() then UI.Status("Profile changed"); return end
+        if item.detail then
+            W.Message(item.category, item.label .. "\n" .. item.detail)
             return
         end
-    end
-    
-    -- N/A if not all Trigger values match
-    local Triggers, field = slider:GetUserData(TRIGGERS), slider:GetUserData(FIELD)
-    local sliderValue, currentValue
-    for _, Trigger in ipairs(Triggers) do
-    
-        currentValue = Trigger[field]
-        
-        if not sliderValue then
-            sliderValue = currentValue
-            slider:SetValue(sliderValue)
-        elseif sliderValue ~= currentValue then
-            slider:SetValue((slider.min+slider.max)/2)
-            slider.editbox:SetText(SLIDER_VALUE_NA)
-            break
+        if not item.active then
+            UI.Status(item.path and "Settings retained. Add this frame again to review them." or "Inactive data retained for recovery.")
+            return
         end
-    end
+        W.Choose(item.label, {{label = "Restore saved Kong settings", restore = true},
+            {label = "Keep current settings and discard the saved variant"}}, function(choice)
+            W.Message("Resolve profile change", choice.label .. " for " .. item.label .. "?", function()
+                UI.FlushEdits()
+                if UI.HasPending() then UI.Status("Apply or revert edits first"); return end
+                if profile ~= api.Profile() then UI.Status("Profile changed"); return end
+                if choice.restore then ChangeProfile("restore", item)
+                else
+                    local ok, reason = api.ResolveHeld(profile, item.path, item.saved, false)
+                    UI.Status(ok and "Current settings kept" or reason)
+                end
+            end)
+        end)
+    end)
 end
 
--- Callbacks ---------------------------------------------------------------------------------------
-function KongConfig_SliderCheckBox_OnValueChanged(self) 
-    
-    KongConfig:SetStatusText("")
-
-    local triggers, field = self:GetUserData(TRIGGERS), self:GetUserData(FIELD)
-
-    if self:GetValue() then
-        for i, trigger in ipairs(triggers) do 
-            trigger[field] = trigger[field] -- Read from metatable
-        end
-    else
-        for i, trigger in ipairs(triggers) do 
-            rawset(trigger, field, nil)
-        end
-    end
-    
-    KongConfig_UpdateComponents()
+-- Recheck the proposed destination on click. A stale Create must never
+-- overwrite a profile added while the menu was open.
+local function CharacterProfileEntry()
+    local character, existing = api.CharacterProfile()
+    return {
+        label = existing and "Use character profile" or "Create character profile",
+        disabled = not character or existing == api.ProfileKey(),
+        help = character or "Your full character name is unavailable.",
+        action = function()
+            local label, key = api.CharacterProfile()
+            if not label or character ~= label or key ~= existing then
+                UI.Status("Character profile changed - open the menu again")
+                return
+            end
+            ChangeProfile(key and "load" or "copy", key or label)
+        end,
+    }
 end
 
-function KongConfig_TriggerSlider_OnMouseUp(self, _, value)
-  
-    KongConfig:SetStatusText("")
-
-    self:SetValue(value)
-    
-    local triggers, field = self:GetUserData(TRIGGERS), self:GetUserData(FIELD)
-    for i, trigger in ipairs(triggers) do
-        trigger[field] = value
+function UI.ProfileMenu()
+    local profiles = M.Profiles()
+    local removable
+    for _, item in ipairs(profiles) do
+        if not item.current and item.name ~= api.DefaultProfile then removable = true; break end
     end
-    
-    KongConfig_UpdateComponents()
+    local shared = api.ProfileKey() == api.DefaultProfile
+    local entries = {
+        {label = "New profile", action = function()
+            W.Message("New profile", "Profile name", function(name) ChangeProfile("create", name) end, "", "Create Profile", api.ValidateProfileName)
+        end},
+        {label = "Copy current profile", action = function()
+            W.Message("Copy profile", "New profile name", function(name) ChangeProfile("copy", name) end, "", "Copy Profile", api.ValidateProfileName)
+        end},
+        CharacterProfileEntry(),
+        {label = "Rename current profile", disabled = shared, help = shared and "The shared Default profile keeps its name." or nil,
+            action = function()
+                local profile = api.Profile()
+                W.Message("Rename profile", "New profile name", function(name)
+                    if profile ~= api.Profile() then UI.Status("Profile changed - start again"); return end
+                    local ok, reason = api.RenameProfile(name)
+                    if ok then
+                        UI.RefreshList()
+                        if UI.selected and UI.selected.defaults then
+                            local displayName = api.ProfileLabel()
+                            UI.window.path:SetText("Profile defaults - " .. displayName)
+                        end
+                        UI.Status("Profile renamed")
+                    else UI.Status(reason) end
+                end, api.ProfileLabel(), "Rename", function(name)
+                    return api.ValidateProfileName(name, api.ProfileKey())
+                end)
+            end},
+        {label = "Reset current profile", danger = true, action = function()
+            local key, profile = api.ProfileKey(), api.Profile()
+            W.Message("Reset profile", "Remove all settings in this profile?", function()
+                if profile ~= api.Profile() then UI.Status("Profile changed - start again"); return end
+                ChangeProfile("reset", key)
+            end)
+        end},
+        {label = "Delete profile...", danger = true, disabled = not removable, help = not removable and "There are no inactive profiles to delete." or nil,
+            action = function()
+                local items = {}
+                for _, item in ipairs(M.Profiles()) do
+                    if not item.current and item.name ~= api.DefaultProfile then
+                        items[#items + 1] = {label = item.label, name = item.name, category = "Profile", danger = true}
+                    end
+                end
+                W.Choose("Delete profile", items, function(item)
+                    W.Message("Delete profile", "Delete " .. item.label .. "?", function() ChangeProfile("delete", item.name) end)
+                end)
+            end},
+    }
+    local profile = api.Profile()
+    local x = profile and profile._exchange
+    if profile and (#api.ImportDetails(profile) > 0 or x and (x.held or x.rejected or x.missingAreas or x.missingGroups or x.invalidEntries)) then
+        entries[#entries + 1] = {label = "Review inactive settings...", action = function()
+            if profile == api.Profile() then ReviewSettings(profile, x or {}) end
+        end}
+    end
+    entries[#entries + 1] = {divider = true}
+    for _, item in ipairs(profiles) do
+        entries[#entries + 1] = {label = item.label, selected = item.current,
+            action = function() ChangeProfile("load", item.name) end}
+    end
+    return entries
 end
 
-function KongConfig_FadeCheckBox_OnValueChanged() 
-    
-    KongConfig:SetStatusText("")
+local function EditFramePath()
+    if not UI.draft then return end
+    UI.FlushEdits()
+    local draft, entry = UI.draft, UI.selected
+    W.Message("Edit persistence path", "Frame name or path - saved with Apply", function(value)
+        if UI.draft ~= draft then return end
+        draft.newPath = value
+        UI.MarkDirty()
+    end, draft.newPath or (type(draft.record.index) == "string" and draft.record.index or ""), "Set Path", function(text)
+        if UI.draft ~= draft then return nil, "Frame changed. Open the dialog again." end
+        return api.CheckPath(text, entry.temporary and entry.region or UI.CurrentRegion(entry), entry.saved)
+    end)
+end
 
-    local hide = KongConfig_FadeCheckBox:GetValue()
-    if hide then
-        for frame in pairs(KongConfig_SelectedFrames) do
-            if not Kong_Frames[frame.uiFrame] then
-                Kong_RegisterFrame(frame.uiFrame)
+local function NamedSource()
+    local source = M.Copy(UI.draft)
+    source.groups = {}
+    for _, id in ipairs(UI.draft.groups) do
+        local name = G.Name(id)
+        if name then source.groups[#source.groups + 1] = name end
+    end
+    return source
+end
+
+local actions = {
+    use = {"Use Frame Preset...", function() UI.Presets.UseSelected() end},
+    copy = {"Copy Settings...", function()
+        if not UI.draft then return end
+        UI.FlushEdits()
+        local source = NamedSource()
+        local scopes = UI.groupView and {conditions=true, fade=true, mouseover=true, groups=false} or S.all
+        W.Scope("Copy settings", scopes, function(scopes) S.Copy(source, scopes); UI.Status("Settings copied") end)
+    end},
+    paste = {"Paste Settings...", function()
+        if S.clipboard then UI.PasteSettings(S.clipboard, "Paste settings - replace selected sections") else UI.Status("Copy settings from a frame first") end
+    end},
+    reset = {"Reset Settings...", function()
+        if not UI.draft then return end
+        local bundle = UI.Templates.Transfer({record = M.NewRecord(), groups = {}}, S.all)
+        UI.PasteSettings(bundle, "Reset settings - replace selected sections")
+    end},
+    transfer = {"Copy to Frames...", function()
+        if not UI.draft then return end
+        UI.FlushEdits()
+        if UI.dirty then UI.Status("Apply or Revert before copying directly to other frames"); return end
+        local origin = UI.selected
+        if not UI.EntryCurrent(origin) then UI.Status(api.StaleEdit); return end
+        local source, profile, targets = M.Copy(UI.draft), api.Profile(), {}
+        for _, entry in ipairs(UI.entries or {}) do
+            if not entry.temporary and not UI.removals[EntryKey(entry)] and type(entry.index) == "string"
+                and EntryKey(entry) ~= EntryKey(UI.selected) and not (entry.loadIssue and entry.loadIssue.kind == "settings") then
+                targets[#targets + 1] = entry
             end
         end
-    else
-        for frame in pairs(KongConfig_SelectedFrames) do
-            if Kong_Frames[frame.uiFrame] then
-                Kong_UnregisterFrame(frame.uiFrame)
-            end
-        end
-    end
-
-    KongConfig_UpdateComponents()
-    KongConfig_AutoExpandAndCollapse()
-end
-
-function KongConfig_AddConditionButton_OnClick()
-
-    for Frame in pairs(KongConfig_SelectedFrames) do
-        Kong_AddTrigger(Frame.uiFrame, LibUSC:Create("Condition", LibUSC:Create("False")))
-    end
-    
-    KongConfig_UpdateComponents()
-end
-
-function KongConfig_SyncButton_OnClick(self, button, down)
-
-    local ConfigPanel = self.parent
-    local Triggers = ConfigPanel:GetUserData("Triggers")
-    
-    for Frame in pairs(KongConfig_SelectedFrames) do
-        local found = false
-        
-        for _, Trigger in ipairs(Triggers) do
-            if Frame.uiFrame == Trigger.Frame then
-                found = true
-                break
-            end
-        end
-        
-        if not found then
-            Kong_AddTrigger(Frame.uiFrame, Triggers[1].Condition:Clone())
-            
-            -- TODO Copy fade settings if selected triggers are in agreement on them
-        end
-    end
-    
-    KongConfig_UpdateComponents()
-end
-
-function KongConfig_DeleteButton_OnClick(self, button, down)
-
-    local ConfigPanel = self.parent
-    local Triggers = ConfigPanel:GetUserData("Triggers")
-    
-    for i, child in ipairs(KongConfig_ConditionsGroup.children) do 
-        if child == ConfigPanel then
-            AceGUI:Release(tremove(KongConfig_ConditionsGroup.children, i))
-            break
-        end
-    end
-
-    for i=#Triggers,1,-1 do
-        local Trigger = Triggers[i]
-        Kong_RemoveTrigger(Trigger.Frame, Trigger)
-        tremove(Triggers, i)
-    end
-    
-    KongConfig_UpdateComponents()
-    GameTooltip:Hide()
-end
-
-function KongConfig_GroupsComboBox_OnValueChanged(self, _, group, checked)
-    
-    KongConfig:SetStatusText("")
-
-    for frame in pairs(KongConfig_SelectedFrames) do
-        if checked then
-            Kong_AddFrameToGroup(frame.uiFrame, group)
-        else
-            Kong_RemoveFrameFromGroup(frame.uiFrame, group)
-        end
-    end
-    
-    KongConfig_UpdateComponents()
-end
-
-function KongConfig_NewGroupEditBox_OnEnterPressed(self, _, text)
-    
-    if text == "" then
-        KongConfig_Error("Group name cannot be empty.")
-        return
-    else
-        KongConfig:SetStatusText("")
-    end
-    
-    for frame in pairs(KongConfig_SelectedFrames) do
-        Kong_AddFrameToGroup(frame.uiFrame, string.lower(text))
-    end
-    
-    KongConfig_UpdateComponents()
-end
-
-function KongConfig_PersistAsDropDown_OnClick(self, button, down)
-
-    KongConfig_PersistAsDropDown.pullout:SetWidth(KongConfig_PersistAsDropDown.frame:GetWidth() - 30);
-    
-    -- Scan memory if a new frame was selected since last time
-    local Frame = next(KongConfig_SelectedFrames)
-    if Frame ~= KongConfig_PersistAsDropDown:GetUserData(FRAME) then
-        KongConfig_PersistAsDropDown:SetUserData(FRAME, Frame)
-        KongConfig_PersistAsDropDown:SetList({})
-        KongConfig_PersistAsCoroutine = coroutine.create(KongConfig_PersistableFramePathSearch)
-        local status, err = coroutine.resume(KongConfig_PersistAsCoroutine, Frame.uiFrame, 0)
-        if not status then
-            error(err)
-        end
-    end
-end
-
-function KongConfig_PersistAsComboBox_OnValueChanged(self, _, code)
-
-    KongConfig:SetStatusText("")
-    
-    local Frame = next(KongConfig_SelectedFrames)
-    
-    Kong_RenameFrame(Frame.uiFrame, code)
-    _G[Frame:GetName().."Title"]:SetText(Simplify(code))
-    
-    KongConfig_UpdateComponents()
-end
-
-function KongConfig_UpdateTooltip(self, event)
-    
-    if event == "OnEnter" then
-        GameTooltip:SetOwner(self:GetUserData(OWNER) or self.frame, 
-            self:GetUserData(ANCHOR) or "ANCHOR_TOP")
-        GameTooltip:AddLine(self:GetUserData(TITLE) or self.text:GetText())
-        
-        GameTooltip:AddLine(self:GetUserData(TOOLTIP) or 
-            self:GetUserData(TOOLTIP..self:GetUserData(TRIGGER)), 1,1,1,1,1)
-        
-        GameTooltip:Show()
-    else
-        GameTooltip:Hide()
-    end
-end
-
-function KongConfig_OnDropdownValueChanged(Dropdown, _, value)
-    
-    local CoverButton = Dropdown.obj;
-    if value == BRING_TO_FRONT then
-        KongConfig_BringToFront(CoverButton)
-    elseif value == SEND_TO_BACK then
-        KongConfig_SendToBack(CoverButton)
-    elseif value == CONFIGURE_CHILDREN then
-        KongConfig_CreateChildCoverButtons(CoverButton.uiFrame)
-        if Kong_Frames[CoverButton.uiFrame] then
-            KongConfig_SendToBack(CoverButton)
-        else
-            CoverButton:Hide();
-        end
-    elseif value == CONFIGURE_PARENT then
-        local Parent = CoverButton.uiFrame:GetParent()
-        if Parent and not IsFrameBlacklisted(Parent) then
-            for _, Child in pairs({Parent:GetChildren()}) do
-                if KongConfig_Frames[Child] and not Kong_Frames[Child] then
-                    KongConfig_Frames[Child]:Hide()
+        if #targets == 0 then UI.Status("No other configured frames"); return end
+        W.Scope("Choose sections to copy", S.all, function(scopes)
+            local bundle = UI.Templates.Transfer(source, scopes)
+            local valid, reason = UI.Templates.ValidateBundle(bundle)
+            if not valid then UI.Status(reason); return end
+            local ruleEntries = {}
+            for index, trigger in ipairs(bundle.conditions or {}) do
+                if not T.ConditionOnly(trigger) then
+                    local action = trigger.visibilityAction == "hide" and "Hide" or "Show"
+                    ruleEntries[#ruleEntries + 1] = {index = index, label = action .. " - " .. M.Summary(trigger.Condition)}
                 end
             end
-            local parentCover = KongConfig_CreateCoverButton(Parent)
-            if parentCover then
-                KongConfig_BringToFront(parentCover)
+            local function ChooseTargets(rules)
+                local selection = rules and {}
+                for _, rule in ipairs(rules or {}) do selection[#selection + 1] = rule.index end
+                if not ((selection and #selection > 0) or scopes.fade or scopes.mouseover or scopes.groups or scopes.other) then
+                    UI.Status("Select at least one section or rule to copy.")
+                    return
+                end
+
+                W.Targets(targets, function(selected)
+                    local names, sections = {}, {}
+                    for _, entry in ipairs(selected) do names[#names + 1] = entry.label end
+                    for _, item in ipairs({{"conditions", "Rules to add"}, {"fade", "Fade"}, {"mouseover", "Mouseover"}, {"groups", "Group Memberships"}, {"other", "Behavior"}}) do
+                        if scopes[item[1]] and (item[1] ~= "conditions" or #selection > 0) then
+                            sections[#sections + 1] = item[2]
+                        end
+                    end
+                    if #names == 0 then return end
+
+                    -- Apply the bundle per destination. Recheck revisions and drafts
+                    -- before each write. Count only successful changes.
+                    local function Transfer()
+                        if profile ~= api.Profile() then UI.Status("Profile changed; start again"); return end
+                        if not UI.EntryCurrent(origin) then UI.Status(api.StaleEdit); return end
+                        local copied, failed, report = 0, 0, {}
+                        for _, entry in ipairs(selected) do
+                            local ok, reason, stats
+                            if profile ~= api.Profile() or not UI.EntryCurrent(entry) then
+                                reason = api.StaleEdit
+                            elseif UI.drafts[EntryKey(entry)] or UI.removals[EntryKey(entry)] then
+                                reason = "Apply or Revert pending changes before copying to this frame."
+                            else
+                                local region = UI.CurrentRegion(entry)
+                                local record
+                                record, reason = ReadRecord(entry, region)
+                                local draft = {record = record, groups = region and api.Groups(region) or GroupsFor(entry.index)}
+                                local result
+                                if type(record) == "table" then
+                                    result, reason, stats = UI.Templates.Paste(draft, bundle, scopes, selection)
+                                end
+                                if result and (scopes.groups or scopes.groups == nil and scopes.mouseover) then
+                                    local accepted, issue = G.ReconcileMemberships(draft, result)
+                                    if not accepted then result, reason = nil, issue end
+                                end
+                                if result then
+                                    local changed = not M.Equal(draft, result)
+                                    if not changed then
+                                        ok = true
+                                    elseif region then
+                                        ok, reason = UI.TransferFrame(region, result.record, result.groups, entry)
+                                    else
+                                        ok, reason = api.ApplyPending(entry.saved, result.record, result.groups, nil, entry.key, entry.revision)
+                                    end
+                                    if ok and changed then copied = copied + 1 end
+                                end
+                            end
+                            if not ok then
+                                failed = failed + 1
+                                report[#report + 1] = entry.label .. " - " .. (reason or "Settings are unavailable.")
+                            elseif reason and type(reason) == "string" then
+                                report[#report + 1] = entry.label .. " - " .. reason
+                            elseif stats and (#stats.duplicates > 0 or #stats.rejected > 0) then
+                                report[#report + 1] = entry.label .. " - " .. stats.added .. " added, "
+                                    .. #stats.duplicates .. " already present"
+                                for _, index in ipairs(stats.duplicates) do
+                                    report[#report + 1] = M.Summary(bundle.conditions[index].Condition) .. " - already present"
+                                end
+                                for _, rejected in ipairs(stats.rejected) do
+                                    report[#report + 1] = M.Summary(bundle.conditions[rejected.index].Condition)
+                                        .. " - " .. rejected.reason
+                                end
+                            end
+                        end
+                        UI.RefreshList()
+                        local summary = "Copied to " .. copied .. " frame(s)" .. (failed > 0 and (" - " .. failed .. " failed") or "")
+                        UI.Status(summary)
+                        if #report > 0 then W.Message("Transfer results", summary .. "\n\n" .. table.concat(report, "\n")) end
+                    end
+                    local ruleNames = {}
+                    for _, rule in ipairs(rules or {}) do ruleNames[#ruleNames + 1] = rule.label end
+                    local ruleSummary = #ruleNames > 0 and "\n\nAdd rules:\n" .. table.concat(ruleNames, "\n") or ""
+                    W.Message("Copy to frames", "Save immediately to: " .. table.concat(names, ", ")
+                        .. "\nSections: " .. table.concat(sections, ", ") .. ruleSummary, Transfer)
+                end)
             end
+            if #ruleEntries > 1 then W.Targets(ruleEntries, ChooseTargets, true)
+            else ChooseTargets(scopes.conditions and ruleEntries or nil) end
+        end)
+    end},
+    save = {"Save as Frame Preset...", function()
+        if not UI.draft then return end
+        UI.FlushEdits()
+        local source = NamedSource()
+        W.Scope("Save preset sections", S.all, function(scopes)
+            W.Message("Save as Frame Preset", "Preset name", function(name)
+                name = name:match("^%s*(.-)%s*$")
+                local function Save()
+                    local ok, reason = S.Save(name, source, scopes)
+                    UI.Status(ok and "Preset saved" or reason)
+                end
+                if S.Templates()[name] then W.Message("Replace preset", "Replace preset " .. name .. "?", Save) else Save() end
+            end, "", "Save Preset", function(text)
+                local name = text:match("^%s*(.-)%s*$")
+                if name == "" or #name > 80 then return nil, "Use a preset name with 1-80 characters" end
+                return name
+            end)
+        end)
+    end},
+}
+
+function UI.SettingsMenu()
+    local entries = {}
+    if not UI.draft or UI.selected.defaults then return entries end
+    local selected = UI.selected
+    if selected.group then
+        local id = selected.group
+        if G.State(id) then
+            for _, item in ipairs({actions.use, actions.copy, actions.paste}) do
+                entries[#entries + 1] = {label = item[1], action = item[2], disabled = item == actions.paste and not S.clipboard}
+            end
+        end
+        entries[#entries + 1] = {label = "Rename Group", action = function() G.Rename(id) end}
+        entries[#entries + 1] = {label = "Delete Group", action = function() G.Delete(id) end}
+        return entries
+    end
+    if not selected.temporary and not UI.EntryCurrent(selected) then
+        entries[#entries + 1] = {label = "Reload this frame", action = function()
+            W.Message("Reload this frame", "Discard edits to this frame only?", function()
+                if UI.selected ~= selected then return end
+                local key = EntryKey(selected)
+                UI.drafts[key], UI.removals[key], UI.issues[key] = nil, nil, nil
+                ClearDraft()
+                UI.RefreshList()
+                for _, item in ipairs(UI.entries) do
+                    if item.key == key then UI.Select(item, true); return end
+                end
+                UI.ShowSelection(nil)
+                UI.Status("Frame is no longer available")
+            end)
+        end}
+    end
+    local function AddAction(item)
+        local locked = item == actions.use and UI.draft.record.followGroup and G.Active(UI.draft) ~= nil
+        local empty = item == actions.paste and not S.clipboard
+        entries[#entries + 1] = {label = item[1], action = item[2], disabled = empty or locked,
+            help = locked and "Edit the group or stop following it first." or empty and "Copy settings from a frame first." or nil}
+    end
+    AddAction(actions.use)
+    AddAction(actions.save)
+    entries[#entries + 1] = {divider = true}
+    AddAction(actions.copy)
+    AddAction(actions.paste)
+    AddAction(actions.transfer)
+    AddAction(actions.reset)
+    entries[#entries + 1] = {divider = true}
+    entries[#entries + 1] = {label = "Check visibility", action = function()
+        if UI.selected == selected then UI.CheckVisibility(selected) end
+    end, help = "Check this frame and its parents for visibility conflicts."}
+    entries[#entries + 1] = {label = "Edit persistence path", action = EditFramePath,
+        help = "Choose the frame name or path Kong will use after reload. Apply to save it."}
+    return entries
+end
+
+local resourceEvents = {
+    "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED",
+    "UNIT_MAXPOWER", "UNIT_DISPLAYPOWER", "PLAYER_ENTERING_WORLD",
+    "PLAYER_SPECIALIZATION_CHANGED", "UPDATE_SHAPESHIFT_FORM", "DISPLAY_SIZE_CHANGED", "UI_SCALE_CHANGED",
+    "SPELLS_CHANGED", "UNIT_PET", "ADDON_LOADED",
+}
+
+function UI.WindowShown(window)
+    UI.Picker.combat = W.InCombat() and true or false
+    UI.Window.Fit(window)
+    UI.Editor.InvalidateSpellBook()
+    M.lib.InvalidatePrimaryPower()
+    for _, event in ipairs(resourceEvents) do pcall(window.RegisterEvent, window, event) end
+end
+
+-- Window subscriptions refresh open controls only. A combat-time scan can
+-- leave a saved spell unresolved until the book is readable again.
+function UI.WindowEvent(window, event, unit)
+    if event == "PLAYER_REGEN_DISABLED" or event == "PLAYER_REGEN_ENABLED" then
+        UI.Picker.CombatChanged(event == "PLAYER_REGEN_DISABLED")
+        if event == "PLAYER_REGEN_ENABLED" and UI.Editor.trigger then UI.Editor.InvalidateSpellBook() end
+        return
+    end
+    if event == "ADDON_LOADED" then UI.FrameSearch.InvalidateIndex(); return end
+    if event == "DISPLAY_SIZE_CHANGED" or event == "UI_SCALE_CHANGED" then
+        UI.Window.Fit(window)
+        G.PaintAreas()
+        UI.Picker.RefreshConfigHighlight()
+        return
+    end
+    local secretUnit = M.lib.IsSecretValue(unit)
+    if event == "SPELLS_CHANGED" then UI.Editor.InvalidateSpellBook(); return end
+    if event == "UNIT_PET" then
+        if secretUnit or unit == "player" then
+            UI.Editor.InvalidateSpellBook()
+            R.UpdateStatus()
+        end
+        return
+    end
+    if event == "PLAYER_ENTERING_WORLD" then UI.FrameSearch.InvalidateIndex() end
+    if event == "PLAYER_SPECIALIZATION_CHANGED" or event == "PLAYER_ENTERING_WORLD" then UI.Editor.InvalidateSpellBook() end
+    if secretUnit or (event ~= "UNIT_MAXPOWER" and event ~= "UNIT_DISPLAYPOWER" and event ~= "PLAYER_SPECIALIZATION_CHANGED")
+        or unit == nil or unit == "player" then
+        M.lib.InvalidatePrimaryPower()
+        R.UpdateStatus()
+    end
+end
+
+function UI.WindowHidden(window)
+    UI.Picker.Stop(true)
+    if window.statusBox.fadeAt then UI.Status() end
+    window.moving, window.resizing = nil, nil
+    UI.FrameSearch.EndSession()
+    UI.Picker.SidebarHover()
+    UI.Picker.RefreshConfigHighlight()
+    window:StopMovingOrSizing()
+    UI.Sidebar.Cancel()
+    for _, event in ipairs(resourceEvents) do window:UnregisterEvent(event) end
+    UI.FlushEdits()
+    UI.SuspendInspector()
+    UI.Editor.InvalidateSpellBook()
+    window.feedback(false)
+    W.HideTooltip()
+    W.ClosePopups()
+    if window.fullLayout then
+        UI.Window.SetCompact(window, false)
+        UI.Sidebar.compactExpanded = nil
+    end
+    local current = S.Initialize()
+    if current.version == 1 then
+        current.window = UI.Window.Geometry(window)
+        current.window.layoutVersion = 3
+        current.window.compact = window.compactGeometry
+    end
+    UI.FrameDiscovery.Reset()
+    api.Resume()
+end
+
+function KongConfig_Show()
+    if not Kong_Initialized then
+        Kong_Warning("No compatible profile loaded. Use /kong profile list and /kong profile load <name>.")
+        return
+    end
+    if not api.CanReadRegion(UIParent) then return end
+    if not UI.window then UI.Window.Create(S.Initialize().window) end
+    local opening = not UI.window:IsShown()
+    local changedProfile = UI.SyncProfile()
+    if api.BeginPreview then api.BeginPreview() end
+    UI.window:Show()
+    api.RefreshFrames()
+    local selected = UI.selected
+    if UI.groupView then
+        UI.RefreshList()
+        UI.RenderPanel()
+    elseif not selected then
+        UI.SelectDefaults()
+    elseif selected and not selected.defaults and not selected.temporary and not UI.drafts[EntryKey(selected)] then
+        UI.ShowSelection(selected)
+    else
+        UI.RefreshList()
+        UI.RenderPanel()
+    end
+    api.PreviewAll()
+    if UI.HasPending() then PendingText()
+    else
+        if not UI.message or changedProfile then UI.Status() end
+        UI.UpdateActions()
+    end
+    if opening then
+        local settings = S.Initialize()
+        if settings.version == 1 and settings.pickerEnabled == false then
+            UI.Picker.UpdateSwitch()
+        else
+            UI.Picker.Start()
         end
     end
 end
-Dropdown:SetCallback("OnValueChanged", KongConfig_OnDropdownValueChanged)
