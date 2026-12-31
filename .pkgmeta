@@ -1,0 +1,17 @@
+package-as: Kong2
+enable-nolib-creation: no
+
+move-folders:
+  Kong2/Kong: Kong
+  Kong2/KongConfig: KongConfig
+
+ignore:
+  - README.md
+  - CHANGELOG.md
+  - LICENSE
+  - LICENSE.txt
+  - LICENSE.md
+
+manual-changelog:
+  filename: Kong/CHANGELOG.md
+  markup-type: markdown
