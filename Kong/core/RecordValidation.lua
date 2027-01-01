@@ -39,7 +39,7 @@ local function CheckFrameSwitches(record)
         "Invalid minimap visibility mode")
     assert(record.justHide == nil or type(record.justHide) == "boolean", "Invalid hiding mode")
     assert(record.mouseoverEnabled == nil or type(record.mouseoverEnabled) == "boolean", "Invalid mouseover state")
-    for _, field in ipairs({"independentPet", "independentToT", "linkPartyLayouts", "linkChatParts", "linkMeterParts", "minimapButtons", "minimapControls", "detailsOverrideAlpha"}) do
+    for _, field in ipairs({"independentPet", "independentToT", "linkPartyLayouts", "linkChatParts", "fadeChatControls", "linkMeterParts", "minimapButtons", "minimapControls", "detailsOverrideAlpha"}) do
         assert(record[field] == nil or type(record[field]) == "boolean", "Invalid frame relationship")
     end
 end

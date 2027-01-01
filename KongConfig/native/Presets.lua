@@ -61,10 +61,10 @@ if client.isRetail then Register("TalkingHeadFrame", "", hover) end
 
 Register("QuestWatchFrame ObjectiveTrackerFrame", "quest npc",
     "Show for 5 seconds after supported quest activity, while interacting with an NPC or on mouseover.")
-Register("ChatFrame1", "typing social", "Show while typing, for 8 seconds after a whisper, group, guild or officer message, or on mouseover. Include linked chat controls.",
+Register("ChatFrame1", "typing social", "Show chat for player messages, including whispers, group, guild and public channels.",
     {linkChat = true, title = "Conversations", alternative = {
-        linkChat = true, recentLines = true, title = "All messages", rules = "typing chat",
-        help = "Show while typing, for 8 seconds after any new chat line or on mouseover. Include linked chat controls.",
+        linkChat = true, recentLines = true, title = "Any Chat Line", rules = "typing chat",
+        help = "Show chat for any message, including public channels, loot and system messages.",
     }})
 Register("EssentialCooldownViewer UtilityCooldownViewer BuffIconCooldownViewer BuffBarCooldownViewer",
     "combat target", combatTarget)
@@ -87,7 +87,7 @@ local function Build(recipe, region)
     defaults.alphaOut = recipe.alpha
     if recipe.instant then defaults.secondsIn, defaults.secondsOut, defaults.secondsTillOut = 0, 0, 0 end
     if recipe.linkChat then
-        record.linkChatParts, record.detailsOverrideAlpha = true, true
+        record.linkChatParts, record.detailsOverrideAlpha, record.fadeChatControls = true, true, true
         defaults.secondsOut = 3
     end
     for key in recipe.rules:gmatch("%S+") do
@@ -118,16 +118,6 @@ end
 -- availability so other clients' frames never contribute to skipped counts.
 local multiple = "Multiple Frames"
 local sets = {}
-if modern then
-    for _, recipe in ipairs({recipes.ChatFrame1, recipes.ChatFrame1.alternative}) do
-        sets[#sets + 1] = {
-            label = "Chat: " .. recipe.title, help = recipe.help,
-            members = {{path = "ChatFrame1", recipe = recipe},
-                {path = "QuickJoinToastButton", recipe = {rules = ""}}},
-        }
-    end
-end
-
 -- Keep the existing quick-condition suggestions and one portable recipe.
 -- Only the numbered bars lose their individual Add Preset entries.
 local numbered = {}
@@ -302,7 +292,7 @@ local function Candidates()
             local region, canonical = api.ResolvePath(path)
             if configured[B.Key(path)] or (region and (configured[region] or api.Registered(region) or UI.pendingByRegion[region])) then
                 taken[path] = entry.name
-            elseif recipe and not numbered[path] and not (modern and recipe.linkChat) and region and not seen[region] and UI.Picker.SearchCandidate(region, canonical) then
+            elseif recipe and not numbered[path] and region and not seen[region] and UI.Picker.SearchCandidate(region, canonical) then
                 seen[region] = true
                 entries[#entries + 1] = {entry = entry, path = path, recipe = recipe, region = region}
             end
@@ -334,6 +324,10 @@ local function Add(item)
     if UI.window.fullLayout or UI.SyncProfile() then UI.RefreshList(); return end
     if item.profile ~= api.Profile() then UI.Status(api.StaleEdit); return end
     if item.set then return AddSet(item) end
+    if UI.Compatibility.HidePreset(item.path) then
+        UI.Status("Chattynator controls chat fading. Configure it there.")
+        return
+    end
     local region, path = api.ResolvePath(item.path)
     if not region or region ~= item.region or api.Registered(region) or UI.pendingByRegion[region] then
         UI.Status("This frame changed. Open Add Preset again.")
@@ -357,27 +351,20 @@ end
 
 local function Choice(item, notices)
     item.profile = api.Profile()
+    local state, warning = UI.Compatibility.PresetAdvice(item, notices)
+    if state == "hidden" then return end
     local first = item.set and item.set.members[1]
     local recipe = first and (first.recipe or recipes[first.path]) or item.recipe
     local name = item.set and item.set.label or item.entry.name
     local help = item.set and item.set.help or recipe.help
     if not first and recipe.title then name = "Chat: " .. recipe.title end
-    if recipe.linkChat then
-        help = help .. "\n\nThe chat window fades out over 3 seconds with Override Alpha Control enabled."
-        if item.set then help = help .. " Quick Join appears independently on mouseover." end
-    end
     if recipe.alpha and not recipe.instant then
         help = help .. "\n\nFade to " .. math.floor(recipe.alpha * 100 + .5) .. "% opacity otherwise."
     end
-    help = PresetHelp(recipe, first and item.targets[1] or item.region, first and first.path or item.path, help)
-    if item.conflict then help = help .. "\n\nVisibility may overlap with " .. item.conflict .. "." end
     if recipe.secret then name = name .. "  " .. W.ColorText(W.colors.secret, "Secret") end
-    local provider = notices and UI.SearchProviders.PresetNotice(notices, item.path, item.set and item.set.members)
-    if provider then
+    if state == "warning" then
         name = W.ColorText(W.colors.warning, "!  ") .. name
-        help = help .. "\n\nActive bars from " .. provider .. ". This preset still uses Blizzard frames."
-            .. " For an addon bar, use Frame Search, then choose Use Frame Preset... in its settings."
-            .. "\n\nDisable fading for that bar in the addon or enable Override Alpha Control in Kong."
+        help = help .. "\n\n" .. warning
     end
     return {label = name, help = help, action = function() Add(item) end}
 end
@@ -405,7 +392,7 @@ local function RecipeChoice(entry, catalog, recipe)
     local status = StatusRecipe(path)
     local help = recipe.help
     if recipe.linkChat and not native then
-        help = help:gsub(" Include linked chat controls%.", "") .. "\n\nChat controls are not linked to this frame."
+        help = help .. "\n\nChat controls are not linked to this frame."
     elseif path == "PetFrame" and not native then
         help = help:gsub("Follow the Player Frame when linked%. Also show", "Show")
     end
@@ -459,7 +446,9 @@ local function ApplyRecipe(entry, draft, profile, item)
         PreserveVisibility(result.record, draft.record, selected, bundle)
         if not selected.mouseover then return true end
         result.groups = M.Copy(draft.groups)
-        if recipe.linkChat and NativeTarget(entry, item.path) then result.record.linkChatParts = true end
+        if recipe.linkChat and NativeTarget(entry, item.path) then
+            result.record.linkChatParts, result.record.fadeChatControls = true, true
+        end
         if recipe.padding and not entry.group then
             result.record.mouseoverArea = {padding = recipe.padding}
         end
@@ -548,42 +537,37 @@ end
 
 -- At most three columns. Score actual heights including repeated headers.
 -- Prefer an intact category when splitting it would save only one row.
-local function ColumnEnds(rows, columns)
+local function ColumnEnds(rows, columns, capacity)
     local n = #rows
-    if columns <= 1 or n <= 1 then return {n} end
+    if columns <= 1 or n <= 1 then return {n}, n + (n > 0 and rows[n].section or 0) end
     local function Height(i, j)
         if i > j then return 0 end
         return j-i+2 + rows[j].section-rows[i].section
     end
-    local best, a, b = math.huge
+    local best, overflow, a, b, height = math.huge, math.huge
     for i = 1, n-columns+1 do
         local first = Height(1,i)
         local split = rows[i].section == rows[i+1].section and 1 or 0
         for j = columns == 2 and n or i+1, columns == 2 and n or n-1 do
             local second, third = Height(i+1,j), Height(j+1,n)
             local cuts = split + (j < n and rows[j].section == rows[j+1].section and 1 or 0)
-            local score = 10*math.max(first, second, third) + 11*cuts
-                - math.min(first, second, columns == 2 and second or third)
-            if score < best then best, a, b = score, i, j end
-        end
-    end
-    return columns == 2 and {a,n} or {a,b,n}
-end
-
-local function Grid(categories, columns)
-    local entries, rows, section = {}, {}, 0
-    local notices = UI.SearchProviders.Collect()
-    for i = 0, #B.categories do
-        local name = i == 0 and multiple or B.categories[i]
-        local items = categories[name]
-        if items and #items > 0 then
-            section = section + 1
-            for _, item in ipairs(items) do
-                rows[#rows+1] = {section=section, name=name, choice=Choice(item, notices)}
+            local peak = math.max(first, second, third)
+            local score = 10*peak + 11*cuts - math.min(first, second, columns == 2 and second or third)
+            -- Fit beats category continuity when one extra heading would cause scrolling.
+            local extra = math.max(0, peak - (capacity or peak))
+            if extra < overflow or (extra == overflow and score < best) then
+                best, overflow, a, b, height = score, extra, i, j, peak
             end
         end
     end
-    local ends = ColumnEnds(rows, math.min(columns, #rows))
+    return columns == 2 and {a,n} or {a,b,n}, height
+end
+
+local intro = "These presets use Blizzard frames. For an addon frame, add it first, then open its settings and choose Use Frame Preset..."
+local function GridWidth(columns) return columns * 234 + 12 end
+
+local function GridEntries(rows, ends)
+    local entries = {}
     local first = 1
     for column, last in ipairs(ends) do
         local line, previous = 0
@@ -602,6 +586,35 @@ local function Grid(categories, columns)
     return entries, #ends
 end
 
+local function Grid(categories, columns, button, maxHeight)
+    local rows, section = {}, 0
+    local notices = UI.SearchProviders.Collect()
+    for i = 0, #B.categories do
+        local name = i == 0 and multiple or B.categories[i]
+        local items = categories[name]
+        if items and #items > 0 then
+            local before = #rows
+            for _, item in ipairs(items) do
+                local choice = Choice(item, notices)
+                if choice then
+                    if #rows == before then section = section + 1 end
+                    rows[#rows+1] = {section=section, name=name, choice=choice}
+                end
+            end
+        end
+    end
+    -- Filter and label once. Only the widest available layout may scroll.
+    local limit = math.max(1, math.min(columns, #rows))
+    local ends
+    for count = 1, limit do
+        local capacity = W.GridCapacity(button, GridWidth(count), maxHeight, intro)
+        local height
+        ends, height = ColumnEnds(rows, count, capacity)
+        if height <= capacity then break end
+    end
+    return GridEntries(rows, ends)
+end
+
 function P.Open(button)
     W.HideTooltip(button)
     if W.menu and W.menu:IsShown() and W.menu.keepAnchor == button then W.menu:Hide(); return end
@@ -609,19 +622,15 @@ function P.Open(button)
     UI.FrameSearch.Close()
     UI.FlushEdits()
     UI.RefreshList()
-    local categories, count, frames = Candidates(), 0, 0
-    for _, items in pairs(categories) do
-        count, frames = count + #items + 1, frames + #items
-    end
     local scale = UIParent:GetEffectiveScale() / button:GetEffectiveScale()
     local available = UIParent:GetWidth() * scale - 64
-    local columns = math.max(1, math.min(3, math.ceil(count / 12), math.floor(available / 234)))
-    local entries, used = Grid(categories, columns)
-    if frames == 0 then
+    local columns = math.max(1, math.min(3, math.floor(available / 234)))
+    local above = UIParent:GetHeight() * scale - (button:GetTop() or 0)
+    local maxHeight = math.max(28, math.min(12 * 28, above - 36))
+    local entries, used = Grid(Candidates(), columns, button, maxHeight)
+    if #entries == 0 then
         entries[1] = {label = "No more presets available", disabled = true, column = 1, line = 0}
     end
-    local lines = math.max(1, math.min(12, math.floor(((button:GetTop() or 460) - 36) / 28)))
     W.Menu(button, entries, nil, nil, {above = true, keepAnchor = true, grid = used,
-        intro = "These presets use Blizzard frames. For an addon frame, add it first, then open its settings and choose Use Frame Preset...",
-        minWidth = used * 234 + 12, maxHeight = lines * 28})
+        intro = intro, minWidth = GridWidth(used), maxHeight = maxHeight})
 end

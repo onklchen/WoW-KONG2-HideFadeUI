@@ -46,7 +46,7 @@ local function Advance(region, motion, now)
     local position = motion.span == 0 and 1 or math.min(1, (now - motion.begin) / motion.span)
     local alpha = motion.from + (motion.target - motion.from) * position
     -- A SetAlpha hook can replace this transition while the write is in progress.
-    local ok = (motion.writer or controller.writeAlpha)(region, alpha)
+    local ok = (motion.writer or controller.writeAlpha)(region, alpha, position)
     if motion.generation == generation and transitions[region] == motion and (not ok or position == 1) then
         controller.Cancel(region)
     end
@@ -76,6 +76,12 @@ end
 
 function controller.IsRunning(region)
     return transitions[region] ~= nil
+end
+
+-- Only the waiting phase can be retimed. An active fade keeps its progress.
+function controller.PendingDelay(region)
+    local current = transitions[region]
+    if current and current.begin > clock() then return current.delay end
 end
 
 local function Finite(value)
@@ -111,7 +117,8 @@ function controller.Start(region, initial, target, seconds, delay, speed, writer
     motion.from, motion.target, motion.begin, motion.span, motion.delay, motion.speed = initial, target, begin, span, wait, speed
     motion.writer = writer
     transitions[region] = motion
-    if wait > 0 and not writer then
+    -- Group writers share the same cancellable deadline as individual fades.
+    if wait > 0 then
         WaitForStart(region, motion)
     else
         active[region] = motion

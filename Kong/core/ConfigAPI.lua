@@ -99,7 +99,6 @@ local configAPI = {
     MinimapControlNames = A.MinimapButtons.ControlNames,
     MinimapFaded = A.MinimapButtons.Faded,
     MinimapButtonStatus = A.MinimapButtons.Status,
-    WatchMinimapButtons = A.MinimapButtons.Watch,
     UsesNativeRangeFade = Relations.NativeRange,
     IsGroupFadeContainer = Relations.IsGroupContainer,
     UsesLinkedPartyFade = function(region)

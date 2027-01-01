@@ -9,6 +9,7 @@ local Hidden = A.HideOwnership
 local BindingMode = A.BindingMode
 local Relations = A.FrameRelationships
 local Runtime = A.FrameRuntime
+local Native = A.NativeVisibility
 
 local configPreviewActive = false
 
@@ -37,8 +38,8 @@ local function SafeGetAlpha(region)
     return alpha
 end
 
-local function SafeSetAlpha(region, alpha)
-    if Runtime.NoFade(region) or IsUnsafeRegion(region) then return false end
+local function WriteAlpha(region, alpha, position)
+    if IsUnsafeRegion(region) then return false end
     if (issecretvalue and issecretvalue(alpha)) or type(alpha) ~= "number" then
         return false
     end
@@ -46,7 +47,7 @@ local function SafeSetAlpha(region, alpha)
     if Ownership.Matches(region, value) then
         local readOK, current = pcall(region.GetAlpha, region)
         if readOK and not (issecretvalue and issecretvalue(current))
-            and Ownership.SameAlpha(current, value) then
+            and type(current) == "number" and Ownership.AtTarget(current, value) then
             SecretAlpha.RecordPlain(region, value)
             return true
         end
@@ -54,7 +55,7 @@ local function SafeSetAlpha(region, alpha)
     local ok = Ownership.Write(region, value)
     if ok then
         Ownership.Record(region, value)
-        A.WindowParts.Apply(region, value)
+        A.WindowParts.Apply(region, value, position)
         SecretAlpha.RecordPlain(region, value)
         local follower = Relations.followers[region]
         if follower then SecretAlpha.Redraw(follower) end
@@ -62,11 +63,25 @@ local function SafeSetAlpha(region, alpha)
     return ok
 end
 
+-- Only a live alpha receiver may advance a transition. A delayed or
+-- restored motion loses permission as soon as the receiver changes mode.
+local function WriteFadeStep(region, alpha, position)
+    if Runtime.Output(region) ~= "ALPHA" then return false end
+    return WriteAlpha(region, alpha, position)
+end
+
+-- Restores can outlive a binding and Always Hidden can still own zero.
+-- Neither may write to a reserved identity or an active native controller.
+local function SafeSetAlpha(region, alpha)
+    if Native.BlocksAlpha(region) then return false end
+    return WriteAlpha(region, alpha)
+end
+
 local pendingRestores = setmetatable({}, {__mode = "k"})
 local function SetAlphaOrRetry(region, value, release)
     -- Explicit release can request a final write without activation.
-    if Runtime.NoFade(region) then return end
-    if SafeSetAlpha(region, value) then
+    if Native.BlocksAlpha(region) then return end
+    if WriteAlpha(region, value) then
         pendingRestores[region] = nil
         if release then Ownership.Forget(region) end
     else
@@ -85,18 +100,45 @@ local function SafeRestore(region)
 end
 
 local function BeginAlphaManagement(region)
-    if IsUnsafeRegion(region) then return end
+    if IsUnsafeRegion(region) or Native.BlocksAlpha(region) then return end
     pendingRestores[region] = nil
     Ownership.Capture(region, SecretAlpha.KnownAlpha(region))
 end
 
-Motion.Configure(SafeSetAlpha)
+-- Discovery can promote a live receiver to a native-only identity. Drop
+-- even pending restores without writing a baseline to the new target.
+local function RetireAlpha(region)
+    Motion.Cancel(region)
+    SecretAlpha.UnbindKeepingAlpha(region)
+    pendingRestores[region] = nil
+    Ownership.Forget(region)
+end
+
+-- Retire motion and the Secret binding before publishing native mode.
+-- A later foreign write displaces our baseline. Never read a curve result
+-- to choose the next action. Refuse the switch if restoration is blocked.
+local function ReleaseAlpha(region)
+    local gated = SecretAlpha.IsActive(region)
+    SecretAlpha.UnbindKeepingAlpha(region)
+    if not gated and Ownership.NeedsRestore(region) then SafeGetAlpha(region) end
+    SafeRestore(region)
+    if pendingRestores[region] then
+        BeginAlphaManagement(region)
+        SecretAlpha.Sync(region, Kong_Frames[region])
+        return false
+    end
+    -- Until the baseline is accepted a plain fade still owns its deadline.
+    Motion.Cancel(region)
+    return true
+end
+
+Motion.Configure(WriteFadeStep)
 SecretAlpha.Configure(IsUnsafeRegion, SafeSetAlpha, function(region)
     if A.ResumePlainAfterSecret then A.ResumePlainAfterSecret(region) end
 end)
 
 function A.CanRunSecretFade(region)
-    return not Runtime.NoFade(region) and not Relations.blocked[region] and not Relations.native[region]
+    return not Native.BlocksAlpha(region) and not Relations.blocked[region] and not Relations.native[region]
 end
 
 local function FollowParent(region, pair)
@@ -184,16 +226,18 @@ function A.FadeIn(region, trigger)
     end
 end
 
--- Both directions sample alpha only after the secret gate and parent policy
+-- Both directions start ordinary motion only after the secret gate and parent policy
 -- have had a chance to take over. A sampled zero is a valid starting value.
-local function PrepareOrdinaryFade(region)
+local function PrepareOrdinaryFade(region, sampled)
     local setting = Kong_Frames[region]
     if not setting or not Runtime.Managed(region) then return end
-    if Runtime.NoFade(region) then A.NativeVisibility.Refresh(region); return end
+    if Runtime.Output(region) == "NATIVE" then Native.Refresh(region); return end
     if SecretAlpha.Refresh(region) then return end
     local proceed, start = PrepareRelatedFade(region, setting)
     if not proceed then return end
-    local current = start or SafeGetAlpha(region)
+    -- A parent handoff can change local opacity after the end-time sample.
+    if sampled and Relations.pair[region] then sampled = nil end
+    local current = start or sampled or SafeGetAlpha(region)
     if current == nil then return end
     return setting, current, start ~= nil
 end
@@ -211,18 +255,23 @@ end
 function A.FadeOut(region, trigger)
     trigger.refs = trigger.refs - 1
     assert(trigger.refs >= 0, "Condition reference count became negative")
-    if trigger.refs == 0 then
-        if SecretAlpha.IsActive(region) then
-            SecretAlpha.Refresh(region)
-        else
-            trigger.lastFadeTime = Runtime.NoFade(region) and GetTime() or Policy.EndedAt(trigger, SafeGetAlpha(region), GetTime())
-            A.CalculateFadeOut(region)
-        end
-    end
+    if trigger.refs == 0 then A.CalculateFadeOut(region, trigger) end
 end
 
-function A.CalculateFadeOut(region)
-    local setting, current, inherited = PrepareOrdinaryFade(region)
+-- Mouse and condition releases share the same end time. A recalculation
+-- without a departing trigger must preserve the previous deadline.
+function A.CalculateFadeOut(region, ended)
+    local sampled
+    if ended then
+        if SecretAlpha.IsActive(region) then SecretAlpha.Refresh(region); return end
+        if Runtime.Output(region) == "NATIVE" then
+            ended.lastFadeTime = GetTime()
+        else
+            sampled = SafeGetAlpha(region)
+            ended.lastFadeTime = Policy.EndedAt(ended, sampled, GetTime())
+        end
+    end
+    local setting, current, inherited = PrepareOrdinaryFade(region, sampled)
     if not setting then return end
     local target, seconds, delay, speed = Policy.OnDeactivated(setting, current)
     FadeFromKnownAlpha(region, current, target, seconds, delay, speed, inherited)
@@ -230,7 +279,7 @@ end
 
 local function PreviewFrame(region)
     if not Runtime.Managed(region) then return end
-    if Runtime.NoFade(region) then A.NativeVisibility.Refresh(region); return end
+    if Runtime.Output(region) == "NATIVE" then Native.Refresh(region); return end
     SafeGetAlpha(region)
     Motion.Cancel(region)
     if SecretAlpha.IsActive(region) then SecretAlpha.SetConstant(region, 1)
@@ -240,7 +289,7 @@ end
 -- Reconcile a frame after a lifecycle change using its current settings.
 local function ApplyVisibility(region, keepCurrentFade)
     local settings = Kong_Frames[region]
-    if Runtime.NoFade(region) then A.NativeVisibility.Refresh(region); return end
+    if Native.BlocksAlpha(region) then Native.Refresh(region); return end
     if not Runtime.ShouldManageAlpha(settings, region) then
         if Ownership.NeedsRestore(region) then SafeGetAlpha(region) end
         Motion.Cancel(region)
@@ -249,7 +298,7 @@ local function ApplyVisibility(region, keepCurrentFade)
         local pair = Relations.pair[region]
         if pair and pair.mode == "follow" then FollowParent(region, pair) end
         Hidden.Release(region)
-    elseif settings.justHide then
+    elseif Runtime.Output(region) == "ALWAYS_HIDDEN" then
         local pair = Relations.pair[region]
         if pair and pair.mode then Relations.Detach(region) end
         BeginAlphaManagement(region)
@@ -276,10 +325,7 @@ local function ApplyVisibility(region, keepCurrentFade)
                 if SafeSetAlpha(region, baseline) then current = baseline end
             end
             if current == nil then return end
-            local target, seconds, delay, speed = Policy.OnActivated(settings, current)
-            if target == nil then
-                target, seconds, delay, speed = Policy.OnDeactivated(settings, current)
-            end
+            local target, seconds, delay, speed = Policy.Reconcile(settings, current)
             FadeFromKnownAlpha(region, current, target, seconds, delay, speed, start ~= nil)
         end
     end
@@ -340,11 +386,13 @@ end
 
 local function BeginPreview()
     configPreviewActive = true
+    A.WindowParts.RefreshControls()
     A.NativeVisibility.RefreshAll()
 end
 
 local function Resume()
     configPreviewActive = false
+    A.WindowParts.RefreshControls()
     A.SpellRange.ReleaseUnused()
     for region in pairs(Kong_Frames) do
         ApplyVisibility(region)
@@ -355,6 +403,8 @@ end
 A.Visibility = {
     SafeGetAlpha = SafeGetAlpha,
     SafeRestore = SafeRestore,
+    ReleaseAlpha = ReleaseAlpha,
+    RetireAlpha = RetireAlpha,
     BeginAlphaManagement = BeginAlphaManagement,
     SetAlphaOrRetry = SetAlphaOrRetry,
     PreviewFrame = PreviewFrame,

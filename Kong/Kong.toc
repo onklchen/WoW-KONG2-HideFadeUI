@@ -1,5 +1,5 @@
 ## Interface: 11509, 16001, 120107
-## Version: 2.0.0
+## Version: 2.0.1
 ## Title: Kong
 ## Author: onkl (Original Addon by Xentaros)
 ## Notes: Fades UI regions in and out based on user-specified conditions. /kong
@@ -24,21 +24,17 @@
 core\Client.lua
 core\Conditions\Engine.lua
 core\RegionAccess.lua
-core\ChatWindows.lua
-core\Conditions\Types\Logic.lua
-core\Conditions\Types\Math.lua
+core\Conditions\Types\Expressions.lua
 core\Conditions\Types\Misc.lua
 core\Conditions\Types\Text.lua
-core\Conditions\Types\UnitHealth.lua
-core\Conditions\Types\UnitPower.lua
+core\Conditions\Types\UnitResources.lua
 core\Conditions\Types\Unit.lua
 core\Conditions\Types\SpellRange.lua
 core\Conditions\Types\KongExtensions.lua
-core\Conditions\Types\Chat.lua
+features\Chat.lua
 
 core\Conditions\Types\Activity.lua
-core\Conditions\Types\StatusBar.lua
-providers\BagWindows.lua
+providers\RuntimeProviders.lua
 core\Conditions\Types\Bags.lua
 core\Conditions\Types\Travel.lua
 core\Conditions\Types\QuestProgress.lua
@@ -49,9 +45,7 @@ core\HideOwnership.lua
 core\FadeController.lua
 core\TriggerPolicy.lua
 core\ProfileData.lua
-providers\Details.lua
 core\LegacyImport.lua
-core\FramePath.lua
 core\FrameRelationships.lua
 core\WindowParts.lua
 core\NativeVisibility.lua
@@ -64,12 +58,9 @@ core\RecordValidation.lua
 core\FrameRegistry.lua
 core\FrameRuntime.lua
 core\Visibility.lua
-providers\Minimap.lua
-core\FrameFeatures.lua
-features\MinimapVisibility.lua
-features\MinimapButtons.lua
+features\Minimap.lua
 core\Mouseover.lua
 Kong.lua
 core\ConfigAPI.lua
 core\FrameChanges.lua
-CommandLine.lua
+core\CommandLine.lua

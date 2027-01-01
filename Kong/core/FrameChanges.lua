@@ -69,12 +69,17 @@ local function RestoreFrame(region, settings, previous, backups, staged, oldRoot
         setmetatable(trigger, backup.meta)
     end
     Replace(settings, previous)
+    Runtime.BindOutput(region, settings)
     Registry.RestorePath(region, previous.index)
     Attempt(failures, "Groups", GroupRuntime.RestoreMemberships, groups)
     for _, trigger in ipairs(settings) do
         local root = trigger.Condition
         Attempt(failures, "Detach", root.RemoveListener, root, A.OnConditionStateChange)
-        Attempt(failures, "Attach", root.AddListener, root, A.OnConditionStateChange, region, trigger)
+        if Runtime.ShouldObserve(settings, region) and Runtime.AllowsRule(settings, trigger) then
+            Attempt(failures, "Attach", root.AddListener, root, A.OnConditionStateChange, region, trigger)
+        else
+            Attempt(failures, "Suspend", Conditions.Suspend, Conditions, root)
+        end
     end
     Attempt(failures, "Management", Refresh, region)
     Attempt(failures, "Relationships", Runtime.SyncRelationships, region)
@@ -82,7 +87,7 @@ local function RestoreFrame(region, settings, previous, backups, staged, oldRoot
     Attempt(failures, "Alpha binding", SecretAlpha.Sync, region, settings)
     Attempt(failures, "Visibility", A.Visibility.ApplyVisibility, region)
     Attempt(failures, "Native deadline", A.NativeVisibility.RestoreDeadline, deadline)
-    if fade and Runtime.Managed(region) and not A.UsesPreviewAlpha(region) and not SecretAlpha.IsActive(region) then
+    if fade and Runtime.ShouldManageAlpha(settings, region) and Runtime.Managed(region) and not A.UsesPreviewAlpha(region) and not SecretAlpha.IsActive(region) then
         Attempt(failures, "Fade", Motion.Restore, region, fade)
     end
     return Failure(reason, failures)
@@ -204,10 +209,11 @@ local function ReplaceTriggers(region, settings, staged)
         trigger.Condition:RemoveListener(A.OnConditionStateChange)
     end
     Replace(settings, staged)
+    Runtime.BindOutput(region, settings)
     local activate = Runtime.Managed(region)
     for _, trigger in ipairs(settings) do
-        if Runtime.AllowsRule(settings, trigger) then
-            if activate then Conditions:Resume(trigger.Condition) end
+        if activate and Runtime.AllowsRule(settings, trigger) then
+            Conditions:Resume(trigger.Condition)
             trigger.Condition:AddListener(A.OnConditionStateChange, region, trigger)
         else
             Conditions:Suspend(trigger.Condition)
@@ -266,13 +272,6 @@ local function Install(region, settings, staged, validatedGroups, structureChang
     end
 end
 
-local function CaptureDeadline(region)
-    -- A higher-priority map record can temporarily displace another owner.
-    local mapOwner = A.MinimapVisibility.Owner()
-    local owner = mapOwner and A.MinimapVisibility.IsMap(region) and mapOwner or region
-    return A.NativeVisibility.CaptureDeadline(owner)
-end
-
 local function ApplyFrame(region, record, groupNames, path, editKey, revision)
     local settings = Kong_Frames[region]
     if not settings then return false, "Frame is no longer managed" end
@@ -281,6 +280,7 @@ local function ApplyFrame(region, record, groupNames, path, editKey, revision)
         if not valid then return false, canonical end
         path = canonical
     end
+    A.FrameFeatures.Discover(true)
     local ready, problem = Runtime.PrepareRules(region)
     if not ready then return false, problem end
     local staged, message, reused, validatedGroups, owned = StageLive(record, settings, groupNames, region)
@@ -293,7 +293,7 @@ local function ApplyFrame(region, record, groupNames, path, editKey, revision)
     end
     local groups = GroupRuntime.CaptureMemberships(settings.index, path)
     local fade = Motion.Capture(region)
-    local deadline = CaptureDeadline(region)
+    local deadline = A.NativeVisibility.CaptureDeadline(region)
     local previous, oldRoots = {}, {}
     for key, value in pairs(settings) do previous[key] = value end
     local previousMouseoverRefs = previous.Mouseover and previous.Mouseover.refs
@@ -320,6 +320,9 @@ local function ApplyFrame(region, record, groupNames, path, editKey, revision)
     end
     -- The new frame owns its connections now. Cleanup must not roll it back.
     local failures = {}
+    -- Keep the old group deadline intact until persistence succeeds.
+    local group = A.FrameFeatures.hoverGroup
+    if group then Attempt(failures, "Group timing", group.RefreshTiming) end
     for index, trigger in ipairs(previous) do
         if not reused[index] then Release(trigger.Condition, failures) end
     end

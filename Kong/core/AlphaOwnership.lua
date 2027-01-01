@@ -46,13 +46,21 @@ function ownership.NeedsRestore(region)
     return record and record.written
 end
 
--- Compare a public readback with the requested value, never two requests.
--- Some clients store the nearest byte. A nearby off-grid writer still wins.
+-- Readback can land on either side of a half-byte boundary. Allow 0.2
+-- percentage points once, measured against the request, never a rounded copy.
+-- The extra epsilon only covers subtraction at the inclusive boundary.
 function ownership.SameAlpha(current, requested)
     if IsSecret(current) or IsSecret(requested)
         or type(current) ~= "number" or type(requested) ~= "number" then return false end
-    return math.abs(current - requested) <= .000001
-        or math.abs(current - math.floor(requested * 255 + .5) / 255) <= .000001
+    return math.abs(current - requested) <= .002 + 1e-12
+end
+
+-- A near match preserves ownership but must not stop motion short of
+-- its endpoint. Call only with public numbers after the read guards.
+function ownership.AtTarget(current, target)
+    if target == 0 or target == 1 then return current == target end
+    return math.abs(current - target) <= .000001
+        or math.abs(current - math.floor(target * 255 + .5) / 255) <= .000001
 end
 
 function ownership.Observe(region, value)
@@ -105,8 +113,8 @@ end
 local function CanOverride(root, record)
     -- Always Hidden suspends rules but still owns local alpha. Never acquire
     -- ownership for a native range owner or an inactive layout.
-    return ownership.OverrideEnabled(record)
-        and (addon.FrameRuntime.Managed(root) or (record.justHide and addon.FrameRuntime.ShouldManageAlpha(record, root)))
+    return ownership.OverrideEnabled(record) and addon.FrameRuntime.ShouldManageAlpha(record, root)
+        and (record.justHide or addon.FrameRuntime.Managed(root))
 end
 
 -- Reassert the last displayed step without starting a new fade. A gate

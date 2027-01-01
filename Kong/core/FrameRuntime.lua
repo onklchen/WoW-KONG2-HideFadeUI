@@ -19,10 +19,13 @@ local VERSION = A.ProfileData.VERSION
 local deferredRules = setmetatable({}, {__mode = "k"})
 local unregisteringFrames = setmetatable({}, {__mode = "k"})
 local suspendedRegions = setmetatable({}, {__mode = "k"})
--- The map renderer can go black after a fade, including inherited cluster
--- opacity. Native visibility can observe rules without acquiring alpha.
-function Runtime.NoFade(region)
-    return A.NativeVisibility.Active(region) or A.MinimapVisibility.IsMap(region)
+-- Output belongs to the installed receiver. Never copy it into drafts,
+-- shared rules or saved data. A suspended receiver may still need a restore.
+local outputs = setmetatable({}, {__mode = "k"})
+local Native = A.NativeVisibility
+
+function Runtime.Output(region)
+    return outputs[region] or "INACTIVE"
 end
 
 function Runtime.Enabled(settings, region)
@@ -30,24 +33,40 @@ function Runtime.Enabled(settings, region)
         and not Relations.blocked[region] and not Relations.native[region]
 end
 
+-- Bind before listeners or ownership are acquired. Native-only identities
+-- wait for a reviewed owner and a valid target, even with foreign options.
+function Runtime.BindOutput(region, settings)
+    local mode = "INACTIVE"
+    if Runtime.Enabled(settings, region) then
+        if Native.BlocksAlpha(region) then
+            if Native.Ready(region) then mode = "NATIVE" end
+        elseif settings.justHide then mode = "ALWAYS_HIDDEN"
+        else mode = "ALPHA" end
+    end
+    outputs[region] = mode
+end
+
 local function ShouldManageAlpha(settings, region)
-    return Runtime.Enabled(settings, region) and not Runtime.NoFade(region)
+    local mode = outputs[region]
+    return (mode == "ALPHA" or mode == "ALWAYS_HIDDEN") and Runtime.Enabled(settings, region)
 end
 
 local function ShouldObserve(settings, region)
-    if A.MinimapVisibility.IsMap(region) then return settings.minimapHide ~= nil and Runtime.Enabled(settings, region) end
-    return Runtime.Enabled(settings, region) and not settings.justHide
+    local mode = outputs[region]
+    return (mode == "ALPHA" or mode == "NATIVE") and Runtime.Enabled(settings, region)
 end
 
 -- Group members can share a saved tree while supporting different outputs.
--- A map keeps curve-only expressions dormant, including after a resume.
+-- Native receivers keep curve-only expressions dormant across a resume.
 function Runtime.AllowsRule(settings, trigger)
-    return not settings.minimapHide or not A.NativeVisibility.Restricted(trigger.Condition)
+    local region = settings.TriggerDefaults.Frame
+    return not Native.BlocksAlpha(region) or not A.NativeVisibility.Restricted(trigger.Condition)
 end
 
 local function Managed(region)
     local settings = Kong_Frames[region]
-    return settings and ShouldObserve(settings, region) and not suspendedRegions[region]
+    local mode = outputs[region]
+    return settings and Kong_Settings.enabled and (mode == "ALPHA" or mode == "NATIVE") and not suspendedRegions[region]
 end
 
 local CANNOT_SAVE = "Nameless frames cannot be saved."
@@ -151,6 +170,7 @@ end
 function A.RefreshManagement(region)
     local settings = Kong_Frames[region]
     if not settings then return end
+    Runtime.BindOutput(region, settings)
     if not ShouldObserve(settings, region) then
         suspendedRegions[region] = true
         Motion.Cancel(region)
@@ -190,6 +210,34 @@ function A.RefreshManagement(region)
     end
     if Managed(region) and BindingMode.Reveals(region) then A.Visibility.PreviewFrame(region) end
     A.Mouseover.Invalidate()
+end
+
+-- Public listeners survive a mode switch. Rebind only roots that can
+-- require protected data, without restarting unrelated event windows.
+function Runtime.SwitchOutput(region, native)
+    local settings = Kong_Frames[region]
+    -- Only installed trees have event subscriptions and a defaults owner.
+    if not settings or settings.TriggerDefaults.Frame ~= region then return end
+    Runtime.BindOutput(region, settings)
+    local managed = Managed(region)
+    if not native and ShouldManageAlpha(settings, region) then A.Visibility.BeginAlphaManagement(region) end
+    for _, trigger in ipairs(settings) do
+        local root = trigger.Condition
+        if A.NativeVisibility.Restricted(root) then
+            root:RemoveListener(A.OnConditionStateChange)
+            trigger.refs, trigger.conditionActive, trigger.lastFadeTime = 0, false, nil
+            if native or not managed then
+                Conditions:Suspend(root)
+            else
+                Conditions:Resume(root)
+                root:AddListener(A.OnConditionStateChange, region, trigger)
+            end
+        end
+    end
+    A.WindowParts.Sync(region)
+    if not native and managed then
+        if not SecretAlpha.Sync(region, settings) then A.ResumePlainAfterSecret(region) end
+    end
 end
 
 local SyncRelationships
@@ -320,6 +368,14 @@ SyncRelationships = function(edited, retry)
     if focusChanged then A.Mouseover.Invalidate() end
 end
 
+-- Release linked opacity before a member captures its independent baseline.
+local function PrepareRegion(region)
+    A.FrameFeatures.Discover()
+    A.WindowParts.Release(region)
+    local group = A.FrameFeatures.hoverGroup
+    if group then group.Release(region) end
+end
+
 --- No return values. Query registration separately. Anonymous regions stay session-only.
 ---@param region KongRegion
 ---@param persistencePath? KongFramePath
@@ -327,10 +383,10 @@ function Kong_RegisterFrame(region, persistencePath)
     if Kong_Settings and not ProfileData.IsCurrent(Kong_Settings.profile) then return end
     if not FramePath.IsManageable(region) then return end
     if Kong_Frames[region] then return end
-    A.WindowParts.Release(region)
-    A.MinimapButtons.Release(region)
+    PrepareRegion(region)
     Kong_Frames[region] = {}
     Relations.UpdateNativeRange(region)
+    Runtime.BindOutput(region, Kong_Frames[region])
     if ShouldManageAlpha(Kong_Frames[region], region) then A.Visibility.BeginAlphaManagement(region) end
     local framePath = persistencePath or Registry.FindGlobalIndex(region)
     if ( framePath ~= nil ) then
@@ -342,7 +398,7 @@ function Kong_RegisterFrame(region, persistencePath)
     Kong_Frames[region].version = VERSION
     Kong_Frames[region].TriggerDefaults = A.CreateTrigger(region)
     Kong_Frames[region].Mouseover = Kong_AddTrigger(region, NewMouseoverCondition(not ShouldObserve(Kong_Frames[region], region)))
-    if Relations.native[region] or Relations.blocked[region] then A.RefreshManagement(region) end
+    if not ShouldObserve(Kong_Frames[region], region) then A.RefreshManagement(region) end
     SecretAlpha.Sync(region, Kong_Frames[region])
     SyncRelationships(region)
     if BindingMode.Reveals(region) then A.Visibility.PreviewFrame(region) end
@@ -355,6 +411,7 @@ end
 function Runtime.UnregisterFrame(region, restoreVisible)
     if not Kong_Frames[region] then return end
     unregisteringFrames[region] = true
+    A.NativeVisibility.Disable(region, true)
     suspendedRegions[region] = true
     A.Mouseover.Clear(region)
     A.Visibility.SafeGetAlpha(region)
@@ -367,7 +424,7 @@ function Runtime.UnregisterFrame(region, restoreVisible)
     Motion.Cancel(region)
     local path = Registry.Remove(region)
     deferredRules[region] = nil
-    Kong_Frames[region] = nil
+    Kong_Frames[region], outputs[region] = nil, nil
     suspendedRegions[region] = nil
     if restoreVisible and not Relations.native[region] and not Relations.blocked[region] then
         A.Visibility.SetAlphaOrRetry(region, 1, true)
@@ -406,7 +463,8 @@ function Kong_AddTrigger(region, condition, internal)
     if not ready then return nil, reason end
     local trigger = A.CreateTrigger(region)
     trigger.Condition = condition
-    if Managed(region) then
+    local allowed = Managed(region) and Runtime.AllowsRule(Kong_Frames[region], trigger)
+    if allowed then
         trigger.Condition:AddListener(A.OnConditionStateChange, region, trigger)
     else
         Conditions:Suspend(condition)
@@ -415,7 +473,7 @@ function Kong_AddTrigger(region, condition, internal)
     if not internal then Registry.Changed(Kong_Frames[region]) end
     trigger.conditionActive = false
     SecretAlpha.Sync(region, Kong_Frames[region])
-    if Managed(region) and not trigger.Condition.paused and not SecretAlpha.IsGateTrigger(region, trigger)
+    if allowed and not trigger.Condition.paused and not SecretAlpha.IsGateTrigger(region, trigger)
         and trigger.Condition:IsMet() then
         trigger.conditionActive = true
         A.FadeIn(region, trigger)
@@ -460,7 +518,7 @@ local function RollBackSavedFrame(region, setting)
     GroupRuntime.FrameLoaded(setting.index, true)
     A.Visibility.SafeRestore(region)
     Hidden.Release(region)
-    Kong_Frames[region], suspendedRegions[region] = nil, nil
+    Kong_Frames[region], suspendedRegions[region], outputs[region] = nil, nil, nil
     A.WindowParts.Sync()
     A.FrameFeatures.Sync()
     A.Mouseover.Clear(region)
@@ -508,9 +566,9 @@ local function ActivateSavedFrame(region, persisted)
         end
         setting._groupLocal = original and ProfileData.Copy(original)
         setting.mouseoverArea = GroupRuntime.CleanFrameArea(setting.mouseoverArea)
-        A.WindowParts.Release(region)
-        A.MinimapButtons.Release(region)
+        PrepareRegion(region)
         Relations.UpdateNativeRange(region)
+        Runtime.BindOutput(region, setting)
         if ShouldManageAlpha(setting, region) then A.Visibility.BeginAlphaManagement(region) end
         Kong_Frames[region] = setting
 
@@ -598,6 +656,7 @@ function Runtime.Checkpoint(region, settings)
 end
 
 function Runtime.Unload(region, settings)
+    A.NativeVisibility.Disable(region, true)
     A.Visibility.SafeGetAlpha(region)
     Motion.Cancel(region)
     SecretAlpha.UnbindKeepingAlpha(region)
@@ -620,12 +679,13 @@ function Runtime.Detach(region, settings)
     settings.loader = nil
     settings.Mouseover = nil
     settings.TriggerDefaults.Frame = nil
-    Kong_Frames[region] = nil
+    Kong_Frames[region], outputs[region] = nil, nil
     Registry.Detach(region)
 end
 
 function Runtime.Reset()
     Kong_Frames = {}
+    outputs = setmetatable({}, {__mode = "k"})
     deferredRules = setmetatable({}, {__mode = "k"})
     suspendedRegions = setmetatable({}, {__mode = "k"})
     unregisteringFrames = setmetatable({}, {__mode = "k"})

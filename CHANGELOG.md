@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.0.1 (2027-01-01)
+
+### Chat
+- Improved chat visibility conditions, simplified channel selection and presets: **Chat Activity** now supports public channels, Say and Yell. **Any Chat Line** also includes loot, system and addon messages.
+- Chat side buttons and Quick Join now only appear on mouseover.
+- Grouped chat-specific settings under **Chat Settings**.
+
+### Minimap
+- Improved synchronization and responsiveness of minimap buttons and control fades.
+- Fixed linked elements losing their original opacity after repeated fades or visibility mode changes.
+- Grouped minimap-specific settings under **Minimap Settings**. Tooltips now identify skipped elements and explain why.
+
+### Editor
+- Added visibility status of the selected frame next to **Enable Frame**.
+- Improved preset menu layout and addon conflict warnings.
+
+### Performance and reliability
+- Reduced processing overhead during fades, mouseover transitions and combat state changes.
+- Improved visibility rule handling, opacity restoration and switching between fading and hiding.
+
+
 ## 2.0.0 (2026-12-31)
 
 Kong 2 is a rewrite of Kong Automatic UI Hider 1.6a by Xentaros for Retail, Forever and Classic Era. All changes below are relative to 1.6a.

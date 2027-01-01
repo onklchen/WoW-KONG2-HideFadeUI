@@ -163,6 +163,7 @@ function V.UpdateExtendedArea()
     if not UI.window or not UI.window:IsShown() or UI.window.fullLayout or not entry or not entry.region
         or not draft or UI.removals[UI.EntryKey(entry)] then return end
     local record = draft.record
+    if M.MapSelection() and not record.minimapHide then return end
     if not record.mouseoverArea or record.justHide or record.managementEnabled == false then return end
     return FrameArea(MeasureFrame(entry.region), record.mouseoverArea.padding)
 end
@@ -273,32 +274,29 @@ local function LayoutToggles(actions, width, columns)
 end
 
 local reasons = {
-    {"managed", "Managed separately in Kong"},
-    {"moved", "Outside the minimap"},
-    {"fading", "Already using mouseover fading"},
-    {"protected", "Protected"},
-    {"blocked", "Restricted or unreadable"},
+    managed = "Managed separately in Kong",
+    moved = "Outside the minimap",
+    fading = "Already using mouseover fading",
+    protected = "Protected",
+    blocked = "Restricted or unreadable",
 }
 
-local function MapStatus(row)
-    local linked, skipped, counts = M.api.MinimapButtonStatus(UI.selected.region)
-    if not linked then return end
-    row.label:SetText(linked .. " linked · " .. skipped .. " skipped")
+-- Show the committed inventory only on hover. Never pass a region to
+-- the tooltip or allow an addon name to introduce WoW formatting.
+local function MapTooltip(toggle)
+    if V.quick.relationshipOption ~= "minimapButtons" then return toggle.help end
+    local linked, skipped, _, details = M.api.MinimapButtonStatus(UI.selected.region, toggle.sourceKey)
+    if not linked then return toggle.help end
     local lines = {}
-    for _, item in ipairs(reasons) do
-        local n = counts[item[1]]
-        if n then lines[#lines + 1] = item[2] .. " (" .. n .. ")" end
+    for _, item in ipairs(details) do
+        local name = item.name or "Unnamed frame"
+        name = name:gsub("|", "||"):gsub("%c", " ")
+        lines[#lines + 1] = name .. " · " .. reasons[item.reason]
     end
-    row.help = #lines > 0 and table.concat(lines, "\n")
-        or linked == 0 and "No buttons or controls available." or "All available buttons and controls are linked."
-    return row.help
-end
-
-local function LayoutStatus(row, width)
-    row:SetWidth(width)
-    local height = L.MeasureText(row.label, width)
-    row:SetHeight(height)
-    return height
+    table.sort(lines)
+    local counts = linked .. " linked · " .. skipped .. " skipped"
+    if linked + skipped == 0 then lines[1] = "No buttons or controls available." end
+    return toggle.help .. "\n\n" .. counts .. (#lines > 0 and "\n" .. table.concat(lines, "\n") or "")
 end
 
 local function FollowChoices()
@@ -341,6 +339,76 @@ local function MapScopes()
     return {Choice("Minimap only", "container"), Choice("Entire Cluster", "cluster")}
 end
 
+-- IM Style belongs to WoW. Read the setting again on every click, including
+-- after focus changes. Blizzard may clear a draft when it rebuilds chat.
+local function ChatStyle()
+    if not Settings or not Settings.GetValue then return end
+    local ok, value = pcall(Settings.GetValue, "chatStyle")
+    if ok and not M.lib.IsSecretValue(value) and (value == "im" or value == "classic") then
+        return value
+    end
+end
+
+local function CanChangeStyle()
+    if not (Settings and Settings.SetValue and ChatFrameUtil and ChatFrameUtil.GetActiveWindow) then return false end
+    local ok, active = pcall(ChatFrameUtil.GetActiveWindow)
+    return ok and not M.lib.IsSecretValue(active) and active == nil
+end
+
+local function RefreshStyle(check)
+    local value = ChatStyle()
+    check:SetChecked(value == "im")
+    check:SetEnabled(value ~= nil and CanChangeStyle())
+end
+
+local function ChangeStyle(on)
+    local check = V.quick.im
+    local value = on and "im" or "classic"
+    local old = ChatStyle()
+    if old and old ~= value and CanChangeStyle() then
+        local ok = pcall(Settings.SetValue, "chatStyle", value)
+        if not ok or ChatStyle() ~= value then
+            UI.Status("Could not change the WoW chat style.")
+        elseif M.lib.Client.isClassicEra and ChatFrameUtil.UpdateChatFrames and CanChangeStyle() then
+            -- Modern clients already do this in their chatStyle callback.
+            if not pcall(ChatFrameUtil.UpdateChatFrames) then UI.Status("Chat style changed. Reload the UI to refresh chat.") end
+        end
+    end
+    RefreshStyle(check)
+end
+
+-- Keep listeners only while the Behavior tab displays this setting.
+local function WatchStyle(check)
+    if check.chatListeners then return end
+    local handles = {}
+    check.chatListeners = handles
+    local function refresh()
+        if check.chatListeners == handles then RefreshStyle(check) end
+    end
+    local function listen(register, ...)
+        if not register then return end
+        local ok, handle = pcall(register, ...)
+        if ok and handle then handles[#handles+1] = handle end
+    end
+    listen(Settings and Settings.SetOnValueChangedCallback, "chatStyle", refresh, check)
+    if EventRegistry then
+        listen(EventRegistry.RegisterCallbackWithHandle, EventRegistry, "ChatFrame.OnEditBoxFocusGained",
+            function() check:SetEnabled(false) end, check)
+        -- FocusLost fires before Blizzard clears its active edit box.
+        listen(EventRegistry.RegisterCallbackWithHandle, EventRegistry, "ChatFrame.OnEditBoxFocusLost",
+            function() if C_Timer and C_Timer.After then C_Timer.After(0, refresh) else refresh() end end, check)
+        listen(EventRegistry.RegisterFrameEventAndCallbackWithHandle, EventRegistry, "CVAR_UPDATE",
+            function(_, name) if not M.lib.IsSecretValue(name) and name == "chatStyle" then refresh() end end, check)
+    end
+    refresh()
+end
+
+local function UnwatchStyle(check)
+    if not check.chatListeners then return end
+    for _, handle in ipairs(check.chatListeners) do handle:Unregister() end
+    check.chatListeners = nil
+end
+
 local function Build(parent)
     V.frame = W.Frame("Frame", parent)
 
@@ -359,7 +427,14 @@ local function Build(parent)
         if UI.window.tabs then UI.RenderPanel() else V.Render() end
         UI.Picker.RefreshConfigHighlight()
     end, "Off keeps the minimap visible. Turn on to use mouseover and conditions.")
-    quick.scope = W.Dropdown(quick, style.formColumnMaximum, MapScopes, "Minimap only",
+    local special = W.Frame("Frame", V.frame)
+    V.special = special
+    special.map = W.Section(special, "Minimap Settings")
+    special.chat = W.Section(special, "Chat Settings")
+    local left, right = W.Frame("Frame", special), W.Frame("Frame", special)
+    special.left, special.right = left, right
+    quick.scopeLabel = W.Label(right, "Conditionally Hide:")
+    quick.scope = W.Dropdown(right, style.formColumnMaximum, MapScopes, "Minimap only",
         "Hide just the map or include the surrounding controls.", "compact")
     quick.heading = W.Section(quick, "Frame Behavior")
     quick.help = W.Label(quick, "", "help")
@@ -369,40 +444,52 @@ local function Build(parent)
         UI.draft.record.justHide = checked
         if UI.window.tabs then UI.MarkDirty(); UI.RenderPanel() else Changed() end
     end, "Hide this frame without fading. Its rules and mouseover settings stay saved but won't run.\n\nSome frames can only be made transparent and may still block clicks.")
-    quick.relationship = W.Check(quick.actions, "", false, function(checked)
+    local function ChangeLink(checked)
         if not quick.relationshipOption then return end
         UI.FlushEdits()
         UI.draft.record[quick.relationshipOption] = checked
         Changed()
-    end)
+    end
+    quick.standardLink = W.Check(quick.actions, "", false, ChangeLink)
+    quick.specialLink = W.Check(left, "", false, ChangeLink)
     quick.override = W.Check(quick.actions, "Override Alpha Control", false, function(checked)
         UI.FlushEdits()
         UI.draft.record.detailsOverrideAlpha = checked
         Changed()
     end, "Other addons can no longer dim this frame using SetAlpha. Kong controls its opacity. Other addons can still hide or show it.")
-    quick.controls = W.Check(quick.actions, "Fade Minimap Controls", false, function(checked)
+    quick.controls = W.Check(left, "Fade Minimap Controls", false, function(checked)
         UI.FlushEdits()
         UI.draft.record.minimapControls = checked
         Changed()
     end, "Show map controls, mail and queue icons only on mouseover.")
-    for _, toggle in ipairs({quick.hide, quick.override}) do
+    quick.chatControls = W.Check(left, "Fade Chat Controls", false, function(on)
+        if quick.relationshipOption ~= "linkChatParts" or not UI.draft.record.linkChatParts then return end
+        UI.FlushEdits()
+        UI.draft.record.fadeChatControls = on
+        Changed()
+    end, "Show side buttons on window or group mouseover. Includes Quick Join on the main chat window when available. Focused input stays visible. Tabs follow the chat window. Requires Link Chat Parts.")
+    quick.im = W.Check(right, "IM Style (WoW Setting)", false, ChangeStyle,
+        "Switch between IM Style and Classic Style for all chat windows immediately. This WoW setting is independent of Apply and Revert. Finish typing first.")
+    quick.im:Hide()
+    quick.im:HookScript("OnShow", WatchStyle)
+    quick.im:HookScript("OnHide", UnwatchStyle)
+    for _, toggle in ipairs({quick.hide, quick.override, quick.chatControls, quick.im}) do
         toggle.normalHelp = toggle.help
         if toggle.SetMotionScriptsWhileDisabled then toggle:SetMotionScriptsWhileDisabled(true) end
     end
-    quick.standard = {quick.hide, quick.override, quick.relationship}
-    quick.mapActions = {quick.relationship, quick.controls}
-    quick.actions.items = quick.standard
-    quick.status = W.Frame("Frame", quick)
-    quick.status.label = W.Label(quick.status, "", "help")
-    quick.status.label:SetPoint("TOPLEFT")
-    quick.status:EnableMouse(true)
-    quick.status.TooltipText = MapStatus
-    quick.status.update = function() MapStatus(quick.status) end
-    quick.status:SetScript("OnHide", function()
-        if M.api.WatchMinimapButtons then M.api.WatchMinimapButtons(nil) end
-    end)
-    W.Tooltip(quick.status)
-    quick.status:Hide()
+    quick.actions.items = {quick.hide, quick.override, quick.standardLink}
+    quick.specialLink.sourceKey, quick.controls.sourceKey = "minimapButtons", "minimapControls"
+    quick.specialLink.TooltipText, quick.controls.TooltipText = MapTooltip, MapTooltip
+    left.blocks = {
+        {frame = quick.specialLink, layout = LayoutToggle},
+        {frame = quick.controls, layout = LayoutToggle},
+        {frame = quick.chatControls, layout = LayoutToggle},
+    }
+    right.blocks = {
+        {frame = quick.im, layout = LayoutToggle},
+        {frame = quick.scopeLabel, layout = L.MeasureText},
+        {frame = quick.scope, role = "related", layout = LayoutScope},
+    }
     local grouping = W.Frame("Frame", V.frame)
     V.grouping = grouping
     grouping.heading = W.Section(grouping, "Frame Grouping")
@@ -415,9 +502,7 @@ local function Build(parent)
     quick.blocks = {
         {frame = quick.heading, role = "heading", layout = L.MeasureSection},
         {frame = quick.native, layout = LayoutToggle},
-        {frame = quick.scope, layout = LayoutScope},
         {frame = quick.actions, layout = LayoutToggles},
-        {frame = quick.status, role = "related", layout = LayoutStatus},
         {frame = quick.help, role = "related", layout = L.MeasureText},
     }
 
@@ -436,7 +521,7 @@ local function Build(parent)
     end, "Reveal the frame while hovering over it. Adjust the fade in Visibility.")
     mouse.extend = W.Check(mouse, "Extend Mouseover Area", false, ToggleExtendedArea,
         "Include empty space inside the frame and an optional margin. Updates after layout changes. Other windows can block it.")
-    for _, toggle in ipairs({quick.hide, quick.relationship, quick.controls, quick.override, mouse.hover, mouse.extend}) do
+    for _, toggle in ipairs({quick.hide, quick.standardLink, quick.specialLink, quick.controls, quick.override, quick.chatControls, quick.im, mouse.hover, mouse.extend}) do
         toggle.dimLabelWhenOff = true
     end
     mouse.padding = W.Range(mouse, true)
@@ -492,11 +577,7 @@ function V.Refresh()
     local quick, mouse, record = V.quick, V.mouse, UI.draft.record
     if quick:IsShown() then
         local map = quick.relationshipOption == "minimapButtons"
-        local hint = map and not record.minimapHide and "Always Visible" or not map and QuickHint(record) or nil
-        -- Only report committed links. Draft edits never touch live icons.
-        local enabled = map and (record.minimapButtons or record.minimapControls)
-        quick.status:SetShown(enabled and MapStatus(quick.status) ~= nil or false)
-        if quick.status:IsShown() then M.api.WatchMinimapButtons(quick.status.update) end
+        local hint = not map and QuickHint(record) or nil
         quick.help:SetText(hint or "")
         quick.help:SetShown(hint ~= nil)
         local area = record.mouseoverArea
@@ -507,6 +588,7 @@ function V.Refresh()
                 help = "Set how far the mouseover area extends on each side, in UI units. A larger area makes the frame easier to reveal.",
                 inherited = defaultPadding, min = 0, max = 100, global = true,
                 unit = "UI units", sliderStep = 1, emptyResets = true, change = SetAreaPadding,
+                locked = map and not record.minimapHide,
             })
         end
     end
@@ -544,6 +626,23 @@ local function LayoutGrouping(y, width, cell, split, gap)
     return start + height
 end
 
+-- Stack each column independently. On narrow windows the second column
+-- moves below the first without separating a switch from its dependency.
+local function LayoutSpecial(y, width, cell, split, gap)
+    local section = V.special
+    L.Place(section, 0, y, width)
+    L.Place(section.heading, 0, 0)
+    local start = L.MeasureSection(section.heading, width) + L.StackGap("heading", "field")
+    L.Place(section.left, 0, start)
+    local left = LayoutSection(section.left, cell, 1)
+    local offset = split and 0 or left + gap
+    L.Place(section.right, split and cell + style.columnGap or 0, start + offset)
+    local right = LayoutSection(section.right, cell, 1)
+    local height = start + math.max(left, right + offset)
+    section:SetHeight(height)
+    return height
+end
+
 function V.Layout(width, columns)
     if UI.groupView and V.mouse:IsShown() then
         L.Place(V.mouse, 0, 0)
@@ -577,6 +676,10 @@ function V.Layout(width, columns)
         top = split and math.max(top, mouseHeight) or top + gap + mouseHeight
     end
     y = y + top
+    if V.special:IsShown() then
+        y = y + gap
+        y = y + LayoutSpecial(y, width, cell, split, gap)
+    end
     if V.grouping:IsShown() then
         y = y + gap
         y = y + LayoutGrouping(y, width, cell, split, gap)
@@ -589,28 +692,11 @@ function V.Layout(width, columns)
     return y
 end
 
--- Paint effective map restrictions without changing stored switches.
-local function BindToggles(quick, record, option, map)
-    quick.actions.items = map and quick.mapActions or quick.standard
-    quick.native:SetShown(map)
-    quick.native:SetChecked(map and record.minimapHide ~= nil)
-    quick.scope:SetShown(map and record.minimapHide ~= nil)
-    quick.scope:SetCaption(record.minimapHide == "cluster" and "Entire Cluster" or "Minimap only")
-    quick.hide:SetShown(not map)
-    quick.hide:SetEnabled(not map)
-    quick.hide.help = map and mapHelp or quick.hide.normalHelp
-    quick.hide:SetChecked(not map and record.justHide == true)
-    quick.controls:SetShown(map == true)
-    quick.controls:SetChecked(map and record.minimapControls == true)
+local function BindRelationship(quick, record, option)
     local text = option and relationshipText[option]
     local meter = option == "linkMeterParts" and ((UI.selected.region and UI.selected.region == _G.DamageMeter)
         or UI.selected.index == "DamageMeter" or UI.selected.index == '["DamageMeter"]')
     if meter then text = meterText end
-    quick.override:SetShown(not map)
-    quick.override:SetEnabled(not map and not record.justHide)
-    quick.relationship:SetEnabled(map or not record.justHide)
-    quick.override.help = map and mapHelp or quick.override.normalHelp
-    quick.override:SetChecked(not map and record.detailsOverrideAlpha == true)
     quick.relationshipOption = option
     quick.relationship:SetShown(text ~= nil)
     if text then
@@ -621,6 +707,79 @@ local function BindToggles(quick, record, option, map)
         end
         quick.relationship:SetChecked(record[option] == true)
     end
+end
+
+-- Paint frame-specific restrictions without changing stored switches.
+-- IM Style reflects the live client even while the frame draft is dirty.
+local function BindSpecial(quick, record, option, map)
+    local chat = option == "linkChatParts"
+    local specific = map or chat
+    quick.actions:SetShown(not map)
+    quick.standardLink:SetShown(not specific and option ~= nil)
+    quick.relationship = specific and quick.specialLink or quick.standardLink
+    V.special.map:SetShown(map)
+    V.special.chat:SetShown(chat)
+    V.special.heading = map and V.special.map or V.special.chat
+    quick.chatControls:SetShown(chat)
+    quick.chatControls:SetChecked(record.fadeChatControls == true)
+    quick.chatControls:SetEnabled(record.linkChatParts == true and not record.justHide)
+    quick.im:SetShown(chat)
+    if chat then RefreshStyle(quick.im) end
+    quick.native:SetShown(map)
+    quick.native:SetChecked(map and record.minimapHide ~= nil)
+    quick.scopeLabel:SetShown(map)
+    quick.scope:SetShown(map)
+    quick.scope:SetEnabled(map and record.minimapHide ~= nil)
+    quick.scopeLabel:SetAlpha(record.minimapHide and 1 or .4)
+    quick.scope:SetCaption(record.minimapHide == "cluster" and "Entire Cluster" or "Minimap only")
+end
+
+-- Ordinary and special sections have separate controls. Bind the current
+-- one after choosing its column to avoid inheriting another frame's help.
+local function BindToggles(quick, record, option, map)
+    BindSpecial(quick, record, option, map)
+    quick.hide:SetShown(not map)
+    quick.hide:SetEnabled(not map)
+    quick.hide.help = map and mapHelp or quick.hide.normalHelp
+    quick.hide:SetChecked(not map and record.justHide == true)
+    quick.controls:SetShown(map == true)
+    quick.controls:SetChecked(map and record.minimapControls == true)
+    quick.override:SetShown(not map)
+    quick.override:SetEnabled(not map and not record.justHide)
+    quick.relationship:SetEnabled(map or not record.justHide)
+    quick.override.help = map and mapHelp or quick.override.normalHelp
+    quick.override:SetChecked(not map and record.detailsOverrideAlpha == true)
+    BindRelationship(quick, record, option)
+end
+
+-- A group owns the reveal rule. Each frame keeps its local hit geometry.
+local function RenderBehavior(record, effective, option, map, fixed)
+    local quick, mouse = V.quick, V.mouse
+    local enabled = not fixed and (map or not record.justHide)
+    local reveal = M.Mouseover(effective)
+    mouse.hover:SetChecked(effective.mouseoverEnabled ~= false and reveal ~= nil)
+    mouse.hover:Show()
+    V.groups:SetShown(not UI.groupView)
+    if UI.groupView then
+        mouse.hover:SetEnabled(true)
+        mouse.extend:Hide()
+        mouse.padding:Hide()
+        B.Render()
+        UI.LayoutInspector()
+        return
+    end
+    BindToggles(quick, record, option, map)
+    local following = not fixed and BindFollow(quick, record)
+    mouse.extend:SetShown(M.api.MouseoverAreaSpace ~= nil)
+    mouse.extend:SetChecked(record.mouseoverArea ~= nil)
+    mouse.extend:SetEnabled(enabled)
+    if not fixed then RenderGroups() end
+    mouse.hover:SetEnabled(enabled and not following)
+    V.groups.input:SetEnabled(enabled)
+    V.groups:SetAlpha(enabled and 1 or .5)
+    B.Render()
+    V.Refresh()
+    UI.LayoutInspector()
 end
 
 -- Bind Behavior or Visibility to the current draft. Fade scope belongs to one
@@ -636,10 +795,10 @@ function V.Render()
     local option = SelectedOption()
     local map = option == "minimapButtons"
     local fixed = map and not record.minimapHide
-    local enabled = map or not record.justHide
     V.mapNotice:SetShown(behavior and map)
     quick:SetShown(behavior and not UI.groupView)
-    mouse:SetShown(behavior and not fixed)
+    mouse:SetShown(behavior)
+    V.special:SetShown(behavior and not UI.groupView and (map or option == "linkChatParts"))
     if behavior and not B.frame then B.Build(V.frame) end
     if B.frame then B.frame:SetShown(behavior) end
     values:SetShown(not behavior)
@@ -647,48 +806,11 @@ function V.Render()
     values.select:SetShown(not global and not fixed)
     V.grouping:SetShown(behavior and not UI.groupView and not fixed)
     local effective = UI.followRecord or record
+    if behavior then return RenderBehavior(record, effective, option, map, fixed) end
     local source, caption, help = effective.TriggerDefaults, "Default Visibility",
         global and "These values apply to frames that inherit profile defaults."
             or "Turn a switch on to set a frame-specific value."
-    if behavior then
-        local reveal = M.Mouseover(effective)
-        mouse.hover:SetChecked(effective.mouseoverEnabled ~= false and reveal ~= nil)
-        mouse.hover:Show()
-        V.groups:SetShown(not UI.groupView)
-        if UI.groupView then
-            mouse.hover:SetEnabled(true)
-            mouse.extend:Hide()
-            mouse.padding:Hide()
-            B.Render()
-            UI.LayoutInspector()
-            return
-        end
-        BindToggles(quick, record, option, map)
-        -- Always Visible retains the draft rules as a read-only list.
-        if fixed then
-            quick.follow:Hide()
-            quick.source:Hide()
-            mouse.extend:Hide()
-            B.Render()
-            V.Refresh()
-            UI.LayoutInspector()
-            return
-        end
-        local following = BindFollow(quick, record)
-        -- The group supplies the reveal rule, but each member still owns
-        -- its hit target, including native minimap hover.
-        mouse.extend:SetShown(M.api.MouseoverAreaSpace ~= nil)
-        mouse.extend:SetChecked(record.mouseoverArea ~= nil)
-        mouse.extend:SetEnabled(enabled)
-        RenderGroups()
-        mouse.hover:SetEnabled(enabled and not following)
-        V.groups.input:SetEnabled(enabled)
-        V.groups:SetAlpha(enabled and 1 or .5)
-        B.Render()
-        V.Refresh()
-        UI.LayoutInspector()
-        return
-    elseif not global and not fixed and not UI.followRecord then
+    if not global and not fixed and not UI.followRecord then
         local reveal = M.Mouseover(record)
         if V.scope == "mouseover" then
             source, caption = reveal, "MouseOver"

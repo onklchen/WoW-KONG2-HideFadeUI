@@ -1,5 +1,5 @@
 ## Interface: 11509, 16001, 120107
-## Version: 2.0.0
+## Version: 2.0.1
 ## Title: Kong Config
 ## Author: onkl (Original Addon by Xentaros)
 ## Notes: Fades UI regions in and out based on user-specified conditions. /kong
@@ -23,14 +23,11 @@
 ## SavedVariables: KongConfig_DB
 
 native\Model.lua
-providers\Compatibility.lua
-native\Presentation.lua
-native\Catalog.lua
 native\FrameCatalog.lua
+providers\Compatibility.lua
+native\Catalog.lua
 native\RuleLinks.lua
 native\Templates.lua
-native\Storage.lua
-native\Style.lua
 native\Layout.lua
 native\Controls.lua
 native\Autocomplete.lua
@@ -46,11 +43,9 @@ native\Visibility.lua
 native\Window.lua
 native\Inspector.lua
 native\Diagnostics.lua
-native\FrameDiscovery.lua
 native\PickerLayers.lua
 native\PickerHidden.lua
 native\Picker.lua
-providers\Bars.lua
 native\FrameSearch.lua
 native\Presets.lua
 KongConfig.lua

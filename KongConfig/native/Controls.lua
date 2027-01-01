@@ -1386,13 +1386,7 @@ local function MenuCreate(menu, callback, width)
     return menu.create:GetHeight() + 6
 end
 
--- Share one scrolling popup. A create field can stand alone before the
--- first choice exists. Restore the list when another menu takes over.
-function W.Menu(anchor, entries, x, y, options)
-    local fitAnchor = options and options.fitAnchor
-    local keepAnchor = fitAnchor or options and options.keepAnchor
-    if W.menu and (not keepAnchor or W.menu.keepAnchor ~= anchor or #entries == 0) then W.menu:Hide() end
-    if #entries == 0 and not entries.create then return end
+local function MenuFrame()
     local menu = W.menu
     if not menu then
         menu = W.Frame("Frame", UIParent)
@@ -1415,6 +1409,27 @@ function W.Menu(anchor, entries, x, y, options)
         menu:Hide()
         W.menu = menu
     end
+    return menu
+end
+
+-- Measure the same wrapped label at the same scale used by the final popup.
+-- A narrower grid can need an additional line of introductory text.
+function W.GridCapacity(anchor, width, maxHeight, intro)
+    local menu = MenuFrame()
+    if menu:IsShown() then menu:Hide() end
+    menu:SetScale(anchor:GetEffectiveScale() / UIParent:GetEffectiveScale())
+    local heading = MenuIntro(menu, intro, math.max(width, anchor:GetWidth()))
+    return math.max(1, math.floor((maxHeight - heading) / 28))
+end
+
+-- Share one scrolling popup. A create field can stand alone before the
+-- first choice exists. Restore the list when another menu takes over.
+function W.Menu(anchor, entries, x, y, options)
+    local fitAnchor = options and options.fitAnchor
+    local keepAnchor = fitAnchor or options and options.keepAnchor
+    if W.menu and (not keepAnchor or W.menu.keepAnchor ~= anchor or #entries == 0) then W.menu:Hide() end
+    if #entries == 0 and not entries.create then return end
+    local menu = MenuFrame()
     menu:ClearAllPoints()
     if x and y then
         menu:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", x, y)

@@ -42,7 +42,7 @@ Names("Quests & Objectives", [[
     ObjectiveTrackerFrame QuestWatchFrame WatchFrame QuestLogFrame QuestLogPopupDetailFrame QuestFrame
 ]])
 Names("Chat", [[
-    GeneralDockManager ChatFrameMenuButton ChatFrameChannelButton ChatAlertFrame
+    GeneralDockManager ChatFrameMenuButton ChatFrameChannelButton ChatAlertFrame QuickJoinToastButton
 ]])
 Names(combined, [[
     MainMenuBarBackpackButton ContainerFrameCombinedBags MicroMenu MicroMenuContainer MicroButtonAndBagsBar BagBar BagsBar

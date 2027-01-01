@@ -1,18 +1,16 @@
 -- Focus transitions and the shared mouse / pending-frame driver.
 local _, A = ...
-local Policy = A.TriggerPolicy
 local RegionAccess = A.RegionAccess
 local GroupRuntime = A.GroupRuntime
-local SecretAlpha = A.SecretAlpha
 local BindingMode = A.BindingMode
 local Relations = A.FrameRelationships
 local Bounds = A.HoverBounds
 local Registry = A.FrameRegistry
 local Runtime = A.FrameRuntime
-local Buttons = A.MinimapButtons
-local Map = A.MinimapVisibility
+local Features = A.FrameFeatures
+local Native = A.NativeVisibility
 
-local lastMouseFocus = nil
+local lastMouseFocus, lastGroupHit
 local lastMouseStart = nil -- closest tracked parent; avoid work between its children
 -- Reusable sets: mouseover is an effective on/off state, not a ref count.
 local activeMouseovers = {}
@@ -75,12 +73,15 @@ end
 local function InvalidateMouseLayout()
     -- The closest managed child may be unchanged while its ancestors move.
     focusInvalidated, mouseStateDirty = true, true
+    -- A dormant owner can regain its target without a mouse driver.
+    if Kong_Frames and next(Kong_Frames) then A.FrameFeatures.Discover(true) end
+    if not driverInterval then Native.RefreshAll() end
     layoutDirty = true
     GroupRuntime.InvalidateAreaGeometry()
 end
 
 local function ResetMouseFocus()
-    lastMouseFocus, lastMouseStart = nil, nil
+    lastMouseFocus, lastMouseStart, lastGroupHit = nil, nil, nil
     focusInvalidated = true
 end
 
@@ -100,21 +101,18 @@ local function ReadParent(region)
     end
 end
 
-local function FindFirstTrackedRegion(focus)
+local function FindFirstTrackedRegion(focus, group)
     -- A separately managed child remains the ordinary hover target. Finish
-    -- the same parent walk for the independent map group when needed.
+    -- the same parent walk for an independent feature group when needed.
     local tracked, region = nil, focus
-    local checkMap = Buttons.Active()
+    local checkGroup = group and group.Active()
     while region do
         if not tracked then
             if Runtime.Managed(region) then tracked = region
-            elseif Map.Owner() and region == _G.MinimapCluster and A.NativeVisibility.Surface(Map.Owner()) then
-                -- Zone text and other siblings have no Minimap ancestor.
-                tracked = Map.Owner()
-            end
+            else tracked = Native.FocusOwner(region) end
         end
-        if checkMap and Buttons.HoverTarget(region) then return tracked, true end
-        if tracked and not checkMap or Relations.boundary[region] then break end
+        if checkGroup and group.HoverTarget(region) then return tracked, true end
+        if tracked and not checkGroup or Relations.boundary[region] then break end
         region = ReadParent(region)
         if not RegionAccess.CanRead(region) then break end
     end
@@ -122,13 +120,14 @@ local function FindFirstTrackedRegion(focus)
 end
 
 function A.ForEachTrackedRegion(region, callback, ...)
-    local owner = Map.Owner()
+    local visited
     while RegionAccess.CanRead(region) do
-        if Runtime.Managed(region) then callback(region, ...) end
-        if region == owner then owner = nil end
-        if owner and region == _G.MinimapCluster and A.NativeVisibility.Surface(owner) then
-            callback(owner, ...)
+        if Runtime.Managed(region) then
+            callback(region, ...)
+            if Native.Active(region) then visited = region end
         end
+        local owner = Native.FocusOwner(region)
+        if owner and owner ~= visited then callback(owner, ...) end
         if Relations.boundary[region] then return end
         region = ReadParent(region)
     end
@@ -165,12 +164,7 @@ local function SetMouseoverActive(region, active)
     if active then
         A.CalculateFadeIn(region)
     else
-        if SecretAlpha.IsActive(region) then
-            SecretAlpha.Refresh(region)
-        else
-            trigger.lastFadeTime = Runtime.NoFade(region) and GetTime() or Policy.EndedAt(trigger, A.Visibility.SafeGetAlpha(region), GetTime())
-            A.CalculateFadeOut(region)
-        end
+        A.CalculateFadeOut(region, trigger)
     end
 end
 
@@ -192,6 +186,7 @@ local function RefreshMouseover(tracked)
     for region in pairs(activeMouseovers) do
         if not nextMouseovers[region] then SetMouseoverActive(region, false) end
     end
+    A.WindowParts.RefreshControls(tracked, nextMouseovers)
     activeMouseovers, nextMouseovers = nextMouseovers, activeMouseovers
 end
 
@@ -206,6 +201,25 @@ local function FocusedRegion()
     end
     return focus, focus
 end
+
+-- Clear the flag before callbacks so a new invalidation survives this pass.
+local function RefreshMouseDemand()
+    mouseDemandDirty, mouseDemand = false, false
+    -- A group source can have its own Mouseover disabled. The driver
+    -- needs at least one receiver, regardless of where focus comes from.
+    for region in pairs(Kong_Frames) do
+        if ReceivesMouseover(region) then mouseDemand = true; break end
+    end
+    -- A linked group can need focus even when its owner has no hover rule.
+    local group = Features.hoverGroup
+    if group and group.Active() then mouseDemand = true end
+    local controls
+    hitTestWindows, controls = A.WindowParts.PrepareHover(ReceivesMouseover)
+    mouseDemand = mouseDemand or controls
+    hasAreaCandidates = GroupRuntime.RebuildAreaCandidates(ReceivesMouseover, Kong_Frames, Runtime.Managed)
+    UpdateDriver()
+end
+
 -- Coalesce layout changes before sampling focus and measuring any new areas.
 function A.OnUpdate(self, elapsed, tickTime, pendingTick)
     if not tickTime then
@@ -223,29 +237,19 @@ function A.OnUpdate(self, elapsed, tickTime, pendingTick)
         layoutDirty = false
         A.NativeVisibility.RefreshAll()
     end
-    if mouseDemandDirty then
-        mouseDemandDirty, mouseDemand = false, false
-        -- A group source can have its own Mouseover disabled. The driver
-        -- needs at least one receiver, regardless of where focus comes from.
-        for region in pairs(Kong_Frames) do
-            if ReceivesMouseover(region) then mouseDemand = true; break end
-        end
-        -- Buttons consume focus independently of the map's own reveal rule.
-        mouseDemand = mouseDemand or Buttons.Active()
-        hitTestWindows = A.WindowParts.PrepareHover(ReceivesMouseover)
-        hasAreaCandidates = GroupRuntime.RebuildAreaCandidates(ReceivesMouseover, Kong_Frames, Runtime.Managed)
-        UpdateDriver()
-    end
+    if mouseDemandDirty then RefreshMouseDemand() end
     if not mouseDemand then return end
     local forceFocus = focusInvalidated or mouseStateDirty
     focusInvalidated = false
     local focus, top = FocusedRegion()
     local tracked = lastMouseStart
-    if forceFocus or focus ~= lastMouseFocus then
-        local mapHit
-        tracked, mapHit = FindFirstTrackedRegion(focus)
+    local sample = forceFocus or focus ~= lastMouseFocus
+    if sample then
+        tracked, lastGroupHit = FindFirstTrackedRegion(focus, Features.hoverGroup)
         lastMouseFocus = focus
-        Buttons.Sample(mapHit == true, forceFocus)
+    elseif not hasAreaCandidates and not mouseStateDirty then
+        -- No new focus or geometry can change the linked group this tick.
+        return
     end
     local areaChanged = hasAreaCandidates and GroupRuntime.PollAreas(tickTime, top, forceFocus)
     if tracked ~= lastMouseStart or mouseStateDirty or areaChanged then
@@ -254,6 +258,10 @@ function A.OnUpdate(self, elapsed, tickTime, pendingTick)
         lastMouseStart = tracked
         RefreshMouseover(tracked)
     end
+    -- A direct area hit can reveal a hidden surface before focus changes.
+    -- Sample linked parts once, after the visibility decision has settled.
+    local group = Features.hoverGroup
+    if group and (sample or areaChanged) then group.Sample(lastGroupHit == true, forceFocus) end
 end
 
 local function ReconcileBindingBars()

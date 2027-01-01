@@ -6,7 +6,7 @@ local IsSecretValue = addon.Conditions.IsSecretValue
 local NAME_MAX_BYTES = 128
 local SCHEMA = 2
 local ORIGINAL = "1.6a"
-profiles.VERSION = "2.0.0-alpha.1.11"
+profiles.VERSION = "2.0.0-alpha.1.21"
 
 ---@param displayName? string
 ---@return KongProfile profile

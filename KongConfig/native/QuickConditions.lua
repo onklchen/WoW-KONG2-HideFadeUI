@@ -16,7 +16,7 @@ for _, item in ipairs(UI.Templates.Builtins()) do templates[item.id] = item end
 local C = UI.Catalog
 local definitions, direct, recent = {}, {}, {}
 local general, health, power, specific = {"General"}, {"Health"}, {"Power"}, {"Frame Specific"}
-Q.sections = {general, health, power, specific}
+Q.sections = {specific, general, health, power}
 
 -- Registration fixes display order and builds the two reverse lookups once.
 -- Compound expressions still need Match to inspect their operands.
@@ -159,12 +159,18 @@ Add(specific, "typing", {
     help = "While the chat input is open.",
     name = "Player is Typing in Chat", suggest = IsChat,
 })
-Add(specific, "chat", {
-    label = "New Chat Message", phrase = {"", "New", "No New", "Chat Message in Last"},
-    help = "For 8 seconds after a new chat message.",
-    name = "Message Received in Chat",
-    create = function() return N("Message Received in Chat", M.Number(8)) end, suggest = IsChat,
+Add(specific, "social", {
+    label = "Chat Activity", phrase = {"", "Chat Activity", "No Chat Activity", "in Last"},
+    help = "For %d seconds after a social or channel message, even if filtered. Right-click the active rule to choose channels.",
+    name = "Chat Activity", eventWindow = true, suggest = IsChat,
 })
+Add(specific, "chat", {
+    label = "Any Chat Line", phrase = {"", "Any Chat Line", "No Chat Line", "in Last"},
+    help = "For 8 seconds after any chat line, including loot, system and addon text. Excludes the combat log.",
+    name = "Message Received in Chat", suggest = IsChat,
+})
+-- Old saved event windows use the same delivery hook and duration editor.
+recent["Chat Message Received"] = "chat"
 Add(specific, "moving", {
     label = "Moving", phrase = {"", "Moving", "Not Moving"},
     help = "While you are moving.",
@@ -236,11 +242,6 @@ Add(specific, "honor", {
     help = "For %d seconds after an honor update. This does not measure the amount gained.",
     name = "Honor Update", eventWindow = true,
     suggest = function(path) return path:find("StatusTracking") or path:find("Honor") end,
-})
-Add(specific, "social", {
-    label = "Chat Activity", phrase = {"", "Chat Activity", "No Chat Activity", "in Last"},
-    help = "For %d seconds after a whisper, group, guild or officer message. Right-click the active rule to choose channels.",
-    name = "Chat Activity", eventWindow = true, suggest = IsChat,
 })
 
 local function Supported(spec)

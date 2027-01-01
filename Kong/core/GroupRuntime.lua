@@ -678,6 +678,11 @@ function groups.ForEachHoveredAreaMember(callback)
     end
 end
 
+-- Direct hits exclude visibility inherited from a group or a peer.
+function groups.FrameAreaHovered(region)
+    return hoveredFrames[region] == true
+end
+
 function groups.ForEachHoveredFrameArea(callback)
     for region in pairs(hoveredFrames) do callback(region) end
 end

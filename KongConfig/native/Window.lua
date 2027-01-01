@@ -290,7 +290,7 @@ local function Inspector(window)
     window.heading:SetHeight(24)
     window.heading:SetWordWrap(false)
     window.heading:SetJustifyV("MIDDLE")
-    window.path = W.Label(inspector.header, "", 11, colors.muted)
+    window.path = W.Label(inspector.header, "", nil, colors.muted)
     window.path:SetHeight(16)
     window.path:SetJustifyV("MIDDLE")
     window.path:SetWordWrap(false)
@@ -445,7 +445,7 @@ end
 
 function F.SizeHeading(window)
     L.Place(window.heading, 5, 0, window.inspector:GetWidth() - 10)
-    local pathX = window.management:IsShown() and 17 + window.management:Measure() or 5
+    local pathX = window.management:IsShown() and 11 + window.management:Measure() or 5
     window.path:ClearAllPoints()
     window.path:SetPoint("LEFT", window.inspector.header, "TOPLEFT", pathX, -37)
     window.path:SetPoint("RIGHT", window.inspector.header, "TOPRIGHT", -5, -37)
@@ -455,11 +455,13 @@ function F.SizeHeading(window)
         tab:GetHeight() / 2 + (tab.captionOffset or 0))
 end
 -- A nil group flag selects a frame or defaults. A disabled group keeps the other tabs visible but locked.
-function F.UpdateHeading(window, title, path, pathColor, tabs, frameActions, groupEnabled, fixedMap)
+function F.UpdateHeading(window, title, path, pathColor, tabs, frameActions, groupEnabled, fixedMap, removing)
     window.heading:SetText(title)
     window.path:SetText(path or "")
     window.path:SetTextColor(unpack(pathColor or colors.muted))
-    window.management:SetShown(frameActions)
+    window.management:SetShown(frameActions or not not removing)
+    window.management:SetEnabled(not removing)
+    if removing then window.management:SetChecked(false) end
     window.details.help = groupEnabled ~= nil and "Settings\nRename or delete this group." or "Settings\nApply a preset or copy settings."
     window.details:SetShown(frameActions or groupEnabled ~= nil)
     local previous

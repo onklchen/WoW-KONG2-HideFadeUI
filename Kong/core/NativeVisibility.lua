@@ -4,109 +4,123 @@ local _, A = ...
 local Native = {}
 A.NativeVisibility = Native
 local C, Hidden = A.Conditions, A.HideOwnership
-local active = {}
+local active, serial = {}, 0
+
+-- A feature reserves actual objects, including former identities still
+-- referenced by a registration. A reservation alone never authorizes Hide.
+local protected = setmetatable({}, {__mode = "k"})
+
+function Native.Protect(region, feature)
+    if C.IsSecretValue(region) or not region or protected[region] then return end
+    protected[region] = feature
+    if Kong_Frames and Kong_Frames[region] then
+        A.Visibility.RetireAlpha(region)
+        A.RefreshManagement(region)
+        -- Return only an Always Hidden claim from the previous identity.
+        -- Never restore alpha to the newly reserved stock object.
+        Hidden.Release(region)
+    elseif A.Visibility.Pending(region) then
+        A.Visibility.RetireAlpha(region)
+    end
+end
+
+function Native.ReservedBy(region, feature)
+    return protected[region] == feature
+end
+
+function Native.BlocksAlpha(region)
+    return active[region] ~= nil or protected[region] ~= nil
+end
+
+-- An ancestor may count as hover for a distinct surface owned by a feature.
+function Native.FocusOwner(region)
+    local feature = protected[region]
+    local owner = feature and feature.FocusOwner and feature.FocusOwner(region)
+    if owner and Native.Surface(owner) then return owner end
+    return nil
+end
+
+-- Classify the static operands only. Unknown power or unit inputs cannot
+-- prove that a secondary resource is public on this client.
+local function RestrictedPower(args)
+    local power, unit = args[1], args[2]
+    local def = power and C.Parameters[power.name]
+    if (power and C.IsSecretValue(power.value)) or (unit and C.IsSecretValue(unit.value)) then return true end
+    local value = power and (power.value or (def or {}).value)
+    local token = unit and (unit.value or (C.Parameters[unit.name] or {}).value)
+    return (def and def.automaticPower) or token ~= "player" or not C.IsPublicSecondaryPowerType(value)
+end
 
 -- A native decision cannot consume an alpha curve. Preserve restricted
 -- rules for exchange and for other members of the same visibility group.
 function Native.Restricted(node)
     if not A.Client.isMainline or not node then return false end
     if node.name == "Unit Health is Low" or C.IsVisualSpellRange(node) then return true end
-    if node.name == "Unit Power is Low" then
-        local args = node.Parameters or {}
-        local power, unit = args[1], args[2]
-        local def = power and C.Parameters[power.name]
-        local value = power and (power.value or (def or {}).value)
-        local token = unit and (unit.value or (C.Parameters[unit.name] or {}).value)
-        return (def and def.automaticPower) or token ~= "player" or not C.IsPublicSecondaryPowerType(value)
-    end
+    if node.name == "Unit Power is Low" then return RestrictedPower(node.Parameters or {}) end
     for _, child in ipairs(node.Parameters or {}) do
         if Native.Restricted(child) then return true end
     end
     return false
 end
 
--- Mouseover wins over Hide. Hide-only rule sets default to shown. Ignore
--- opacity endpoints, even if a parent profile uses identical alpha values.
-local function Decision(settings)
-    local hover = settings.Mouseover
-    if hover and hover.refs > 0 then return true end
-    local hasHide, hasShow, reveal, last, excluded
-    for _, trigger in ipairs(settings) do
-        if trigger ~= hover and not A.TriggerPolicy.IsConditionOnly(trigger) then
-            if Native.Restricted(trigger.Condition) then
-                excluded = true
-            elseif trigger.visibilityAction == "hide" then
-                if trigger.refs > 0 then return false, trigger.secondsTillOut end
-                hasHide = true
-            else
-                hasShow = true
-                if trigger.refs > 0 then reveal = true end
-            end
-        end
-        if trigger.lastFadeTime and (not last or trigger.lastFadeTime > last.lastFadeTime) then last = trigger end
-    end
-    if reveal or (hasHide and not hasShow) then return true end
-    -- Restricted rules stay saved for other clients and group members.
-    -- Without a public rule or hover, release our hide. An intentionally
-    -- empty rule set still follows the normal default.
-    if excluded and not hasShow and settings.mouseoverEnabled == false then return true end
-    return false, (last or settings.TriggerDefaults).secondsTillOut
+local function Cancel(state)
+    state.generation = state.generation + 1
+    state.pending, state.due = nil, nil
+    C:CancelScheduled(state)
 end
 
 local function Release(state)
-    C:CancelScheduled(state)
-    state.pending, state.due = nil, nil
+    Cancel(state)
     local old = state.target
     state.target = nil
-    if old then Hidden.Release(old, true) end
+    if old then Hidden.Release(old, state.token) end
 end
 
--- Keep the absolute time separate from the configured delay. Apply can
--- temporarily replace the controller or its timer before Store refuses.
+-- Keep only public deadline data across Apply. Never revive a callback
+-- belonging to an earlier binding, even when its owner object is reused.
 function Native.CaptureDeadline(region)
-    local state = active[region]
+    local feature = protected[region]
+    local state = active[feature and feature.Owner and feature.Owner() or region]
     return state and state.pending
 end
 
--- Reuse only the deadline. The restored rules must independently request
--- the same hide. Never restore a timer handle or a permission to write.
+local function Arm(state, pending)
+    Cancel(state)
+    local generation = state.generation
+    local remaining = pending.time - GetTime()
+    state.pending = pending
+    if remaining > 0 and C:Schedule(state, remaining, function()
+        if active[pending.owner] ~= state or state.generation ~= generation or state.pending ~= pending then return end
+        state.pending, state.due = nil, true
+        Native.Refresh(pending.owner)
+    end) then return true end
+    state.pending, state.due = nil, true
+end
+
 function Native.RestoreDeadline(saved)
     if not saved then return end
     local state = active[saved.owner]
-    if not state then return end
-    -- A zero-delay draft may already have hidden the target. Undo only
-    -- our premature write and let the restored decision request a new wait.
-    if state.due and state.target == saved.target and saved.time > GetTime() then
+    if not state or state.target ~= saved.target then return end
+    local show, delay = A.TriggerPolicy.Native(Kong_Frames[saved.owner])
+    if show or delay ~= saved.delay then return end
+    -- Undo a premature zero-delay draft only through its actual owner.
+    if state.due and saved.time > GetTime() then
         Release(state)
         Native.Refresh(saved.owner)
         state = active[saved.owner]
     end
     local pending = state and state.pending
     if not pending or pending.target ~= saved.target or pending.delay ~= saved.delay then return end
-    local remaining = saved.time - GetTime()
-    if remaining > 0 then
-        if pending.time == saved.time then return end
-        state.pending = saved
-        if C:Schedule(state, remaining, state.elapsed) then return end
-    end
-    C:CancelScheduled(state)
-    state.elapsed()
+    if pending.time == saved.time and saved.time > GetTime() then return end
+    if not Arm(state, saved) then Native.Refresh(saved.owner) end
 end
 
-local function Wait(region, state, destination, delay)
-    local pending = state.pending
-    if pending and pending.delay == delay then
-        -- A scope change by the same owner keeps the running timer. Replace
-        -- the snapshot so a failed Apply still refers to the original target.
-        if pending.target ~= destination then
-            state.pending = {owner = region, target = destination, delay = delay, time = pending.time}
-        end
-        return true
-    end
-    if C:Schedule(state, delay, state.elapsed) then
-        state.pending = {owner = region, target = destination, delay = delay, time = GetTime() + delay}
-        return true
-    end
+local function Wait(region, state, delay, previous)
+    if state.pending and state.pending.delay == delay then return true end
+    -- A new target invalidates the callback but keeps an unchanged delay's
+    -- absolute deadline. An edited duration starts a fresh interval.
+    local due = previous and previous.delay == delay and previous.time or GetTime() + delay
+    return Arm(state, {owner=region, target=state.target, delay=delay, time=due})
 end
 
 local function Visible(region)
@@ -115,45 +129,92 @@ local function Visible(region)
     return ok and not C.IsSecretValue(visible) and visible == true
 end
 
+-- A transfer can keep a blocked hide or an unexpired deadline, never
+-- the outgoing owner's permission to make a later write.
+local function RequestHide(region, state, destination, surface, delay)
+    local previous = state.pending
+    if state.target and state.target ~= destination then Release(state) end
+    if active[region] ~= state then return end
+    if (state.due or not delay or delay <= 0) and Hidden.Retain(destination, state.token) then
+        Cancel(state)
+        state.target, state.due = destination, true
+        return
+    end
+    if not Hidden.Claim(destination, state.token) then return Release(state) end
+    state.target = destination
+    if Hidden.State(destination, state.token) == "hidden" then return end
+    if not Visible(destination) or (surface ~= destination and not Visible(surface)) then return Release(state) end
+    if not state.due and delay and delay > 0 and Wait(region, state, delay, previous) then return end
+    if state.pending then Cancel(state) end
+    state.due = true
+    state.writing = true
+    local result = Hidden.Native(destination, state.token, state.current)
+    state.writing = nil
+    if result == false then Release(state) end
+end
+
 -- Resolve only on application or layout refresh. Geometry reads reuse the
 -- surface even when the target is hidden. Recheck before any native write.
 local function Apply(region, state)
-    if not A.FrameRuntime.Managed(region) or A.IsConfigPreviewActive() then return Release(state) end
     local settings = Kong_Frames[region]
+    if not settings then return Release(state) end
     local destination, surface = state.resolve(region, settings)
-    state.surface = surface
-    if not destination or not surface then return Release(state) end
-    if state.target and state.target ~= destination then Release(state) end
-    local show, delay = Decision(settings)
+    local ready = A.RegionAccess.CanRead(destination) and A.RegionAccess.CanRead(surface)
+        and not A.RegionAccess.IsReserved(destination)
+    local oldSurface = state.surface
+    state.surface = ready and surface or nil
+    if state.ready ~= ready then
+        state.ready = ready
+        A.RefreshManagement(region)
+    elseif ready and oldSurface ~= surface then
+        -- A valid replacement must not reuse cached bounds or mouse focus.
+        A.Mouseover.Invalidate()
+    end
+    if not ready or not A.FrameRuntime.Managed(region) or A.IsConfigPreviewActive() then return Release(state) end
+    if active[region] ~= state or Kong_Frames[region] ~= settings then return end
+    local show, delay = A.TriggerPolicy.Native(settings)
     if show then return Release(state) end
-    if state.target and Hidden.State(state.target) == "hidden" then return end
-    if not Visible(destination) or (surface ~= destination and not Visible(surface)) then return end
-    -- A delayed hide must use the current rule result and target. Disabling
-    -- the owner cancels its own deadline without touching any other owner.
-    if not state.due and delay and delay > 0 then
-        if Wait(region, state, destination, delay) then return end
-    end
-    if state.pending then
-        C:CancelScheduled(state)
-        state.pending = nil
-    end
-    state.due, state.target = true, destination
-    if Hidden.Native(destination) == false then Release(state) end
+    RequestHide(region, state, destination, surface, delay)
+end
+
+-- Only an owned, confirmed hide can end a linked animation early.
+function Native.HiddenTarget(region)
+    local state = active[region]
+    local target = state and state.target
+    if target and Hidden.State(target, state.token) == "hidden" then return target end
 end
 
 function Native.Refresh(region)
     local state = active[region]
     if not state then return end
+    if state.refreshing then
+        if state.writing then state.recheck = true end
+        return
+    end
+    -- Resuming listeners can synchronously ask for visibility again.
+    state.refreshing = true
     local ok, err = pcall(Apply, region, state)
+    -- A native Hide script may enter preview or change the order. Recheck
+    -- once after the setter returns. Never recurse through the same hook.
+    if ok and state.recheck and active[region] == state then ok, err = pcall(Apply, region, state) end
+    state.refreshing, state.writing, state.recheck = nil, nil, nil
     if not ok then
         state.surface = nil
         Release(state)
         geterrorhandler()(err)
+    elseif state.target and active[region] == state and A.FrameFeatures.hoverGroup then
+        -- A deadline or combat recovery can finish after the mouse sample.
+        A.FrameFeatures.hoverGroup.Settle(region)
     end
 end
 
 function Native.RefreshAll()
     for region in pairs(active) do Native.Refresh(region) end
+end
+
+function Native.Ready(region)
+    local state = active[region]
+    return state and state.ready
 end
 
 function Native.Active(region) return active[region] ~= nil end
@@ -172,7 +233,7 @@ function Native.Surface(region)
     if not surface then return end
     if Visible(surface) then return surface end
     local target = state.target
-    if not target or Hidden.State(target) ~= "hidden" then return end
+    if not target or Hidden.State(target, state.token) ~= "hidden" then return end
     if state.canReveal then
         if state.canReveal(target, surface) then return surface end
     elseif surface == target and A.RegionAccess.CanRead(target) then
@@ -181,22 +242,64 @@ function Native.Surface(region)
     end
 end
 
-function Native.Enable(region, resolve, canReveal)
-    if active[region] then Release(active[region]) end
-    local state = {resolve = resolve, canReveal = canReveal}
-    active[region] = state
-    function state.elapsed()
-        state.pending, state.due = nil, true
-        Native.Refresh(region)
+local function Prepare(region, settings, resolve, canReveal, fixed)
+    local previous = active[region]
+    local ok, target, surface = pcall(resolve, region, settings)
+    if not ok or C.IsSecretValue(target) or C.IsSecretValue(surface) then return nil end
+    if not fixed and (not A.RegionAccess.CanRead(target) or not A.RegionAccess.CanRead(surface)
+        or A.RegionAccess.IsReserved(target)) then return nil end
+    serial = serial + 1
+    local state = {resolve=resolve, canReveal=canReveal, token=serial, generation=0, ready=not fixed}
+    -- Native-only identities can wait for an earlier release. A switch
+    -- from alpha requires a valid destination before the handoff.
+    if not fixed and not Hidden.Available(target, previous and previous.token or state.token) then return nil end
+    if previous then Release(previous) end
+    if not fixed then
+        if not Hidden.Claim(target, state.token) then return nil end
+        state.target = target
     end
-    Native.Refresh(region)
-    A.Mouseover.Invalidate()
+    return state
 end
 
-function Native.Disable(region)
+-- Only callers with a reviewed resolver can enter this path. Reserve the
+-- target before retiring alpha so a conflicting request has no side effects.
+function Native.Enable(region, resolve, canReveal)
+    local settings = Kong_Frames[region]
+    if not settings then return false end
+    local fixed = protected[region] ~= nil
+    if not fixed and (settings.justHide or not A.FrameRuntime.Managed(region)) then return false end
+    local previous = active[region]
+    local state = Prepare(region, settings, resolve, canReveal, fixed)
+    if not state then return false end
+    if not fixed and not previous and not A.Visibility.ReleaseAlpha(region) then
+        Release(state)
+        return false
+    end
+    if active[region] ~= previous or Kong_Frames[region] ~= settings then Release(state); return false end
+    active[region] = state
+    function state.current()
+        if active[region] ~= state or not state.target or not A.FrameRuntime.Managed(region)
+            or A.IsConfigPreviewActive() then return false end
+        local live = Kong_Frames[region]
+        local destination, hover = resolve(region, live)
+        return not C.IsSecretValue(destination) and not C.IsSecretValue(hover)
+            and destination == state.target and hover == state.surface and Visible(destination)
+            and (hover == destination or Visible(hover)) and not A.TriggerPolicy.Native(live)
+    end
+    if not fixed then A.FrameRuntime.SwitchOutput(region, true) end
+    Native.Refresh(region)
+    A.Mouseover.Invalidate()
+    return true
+end
+
+function Native.Disable(region, teardown)
     local state = active[region]
     if not state then return end
     active[region] = nil
     Release(state)
+    if not teardown and Kong_Frames[region] and not active[region] then
+        if protected[region] or not state.ready then A.RefreshManagement(region)
+        else A.FrameRuntime.SwitchOutput(region, false) end
+    end
     A.Mouseover.Invalidate()
 end

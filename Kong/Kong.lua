@@ -97,12 +97,13 @@ function A.Enable()
     Kong_Settings.enabled = true
     Conditions.InvalidatePrimaryPower()
     A.LoadFrames()
-    Runtime.SyncRelationships()
+    -- Bind the whole set before resolving links. A following child must never
+    -- write its own idle alpha while its parent still appears inactive.
+    for region, settings in pairs(Kong_Frames) do Runtime.BindOutput(region, settings) end
+    Runtime.SyncRelationships(nil, true)
     for region in pairs(Kong_Frames) do
         A.RefreshManagement(region)
     end
-    -- The relationship pass still sees suspended records until the loop
-    -- above has resumed their rules. Reacquire feature owners only now.
     A.FrameFeatures.Sync()
     A.Mouseover.Invalidate()
 end
@@ -357,25 +358,38 @@ local function Logout()
     rawset(Kong_Settings, "error", Short(table.concat(messages, " / "), 720))
 end
 
+local function AddonLoaded(name)
+    BindingMode.Attach()
+    if Kong_Initialized and next(Kong_Frames) then
+        A.FrameFeatures.Discover(true)
+        -- A late addon can replace a target or reparent its surface while
+        -- the selected owner stays the same and no layout event fires.
+        A.NativeVisibility.RefreshAll()
+    end
+    A.FrameFeatures.DiscoverMembers()
+    if A.WindowParts.Active() then A.WindowParts.Queue() end
+    if name == "Kong" and not Kong_Settings then
+        A.Info(WELCOME)
+    end
+end
+
+local function EnterCombat()
+    if not Kong_Settings or not Kong_Settings.enabled then return end
+    for region in pairs(Kong_Frames) do
+        if A.Visibility.IsUnsafeRegion(region) then
+            Motion.Cancel(region)
+            SecretAlpha.Suspend(region)
+        end
+    end
+end
+
 -- Route lifecycle events to the owners of live frames. Cursor changes invalidate
 -- focus alone, while layout changes can also invalidate frame relationships.
 function A.OnEvent(self, event, arg1, ...)
-
     if event == "ADDON_LOADED" then
-        BindingMode.Attach()
-        A.MinimapButtons.Discover()
-        if A.WindowParts.Active() then A.WindowParts.Queue() end
-        if arg1 == "Kong" and not Kong_Settings then
-            A.Info(WELCOME)
-        end
+        AddonLoaded(arg1)
     elseif event == "PLAYER_REGEN_DISABLED" then
-        if not Kong_Settings or not Kong_Settings.enabled then return end
-        for region in pairs(Kong_Frames) do
-            if A.Visibility.IsUnsafeRegion(region) then
-                Motion.Cancel(region)
-                SecretAlpha.Suspend(region)
-            end
-        end
+        EnterCombat()
     elseif event == "PLAYER_REGEN_ENABLED" then
         -- Retry parts and paths before rebuilding relationships so visibility sees the new bindings.
         A.WindowParts.Retry()
@@ -390,7 +404,7 @@ function A.OnEvent(self, event, arg1, ...)
     elseif event == "DISPLAY_SIZE_CHANGED" or event == "UI_SCALE_CHANGED" or event == "PLAYER_ENTERING_WORLD" then
         if event == "PLAYER_ENTERING_WORLD" then
             A.loadingWorld = nil
-            A.MinimapButtons.Discover(true)
+            A.FrameFeatures.DiscoverMembers(true)
             Registry.RetryRestrictedPaths()
             Runtime.ScheduleRelationshipRefresh(true)
             A.WindowParts.Queue()
@@ -400,7 +414,7 @@ function A.OnEvent(self, event, arg1, ...)
         A.Mouseover.InvalidateLayout()
         Runtime.ScheduleRelationshipRefresh()
         if event == "EDIT_MODE_LAYOUTS_UPDATED" then
-            A.MinimapButtons.Discover(true)
+            A.FrameFeatures.DiscoverMembers(true)
             A.WindowParts.Queue()
         end
     elseif event == "UNIT_PET" and not Conditions.IsSecretValue(arg1) and arg1 == "player" then

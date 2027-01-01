@@ -1,14 +1,14 @@
 <Bindings>
-    <Binding name="KONG_ENABLE" description="Enable UI Fading" header="KONG">
+    <Binding category="ADDONS" name="KONG_ENABLE" description="KONG: Enable UI Fading">
         Kong_EnableCommandHandler();
     </Binding>
-    <Binding name="KONG_DISABLE" description="Disable UI Fading">
+    <Binding category="ADDONS" name="KONG_DISABLE" description="KONG: Disable UI Fading">
         Kong_DisableCommandHandler();
     </Binding>
-    <Binding name="KONG_TOGGLE" description="Toggle UI Fading On/Off">
+    <Binding category="ADDONS" name="KONG_TOGGLE" description="KONG: Toggle UI Fading On/Off">
         Kong_ToggleCommandHandler();
     </Binding>
-    <Binding name="KONG_CONFIG" description="Open Config GUI">
+    <Binding category="ADDONS" name="KONG_CONFIG" description="KONG: Open Config GUI">
         if (C_AddOns and C_AddOns.LoadAddOn or LoadAddOn)('KongConfig') then
             KongConfig_Show()
         else
